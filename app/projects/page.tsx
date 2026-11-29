@@ -23,6 +23,20 @@ interface Project {
 
 const featuredProjects: Project[] = [
   {
+    title: "Aether",
+    description:
+      "A compiler for a subset of Go, written in Go. It produces static Linux x86-64 executables through its own IR, SSA optimizer, register allocator, amd64 backend and runtime, with a conservative garbage collector and goroutines.",
+    github: "https://github.com/stevenstank/aether",
+    tech: ["Go 1.26", "Stdlib only", "Compilers", "SSA", "x86-64", "GNU as/ld"],
+    status: "Built",
+    featured: true,
+    category: "Compilers / Go",
+    writeup: {
+      href: "/blog/building-aether-inside-a-go-compiler",
+      label: "Read the writeup",
+    },
+  },
+  {
     title: "Atlas",
     description:
       "An explicit-state model checker and assignment optimizer in Go. It checks safety invariants, produces counterexample traces, and solves assignment problems with branch-and-bound.",

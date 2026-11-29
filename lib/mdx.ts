@@ -176,8 +176,10 @@ export async function getAdjacentPosts(type: 'blog' | 'projects', currentSlug: s
     return { previous: null, next: null };
   }
 
+  // posts are newest first, so the previous (older) post is the one after
+  // the current index and the next (newer) post is the one before it.
   return {
-    previous: currentIndex > 0 ? posts[currentIndex - 1] : null,
-    next: currentIndex < posts.length - 1 ? posts[currentIndex + 1] : null,
+    previous: currentIndex < posts.length - 1 ? posts[currentIndex + 1] : null,
+    next: currentIndex > 0 ? posts[currentIndex - 1] : null,
   };
 }

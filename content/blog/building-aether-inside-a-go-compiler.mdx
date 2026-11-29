@@ -1,0 +1,903 @@
+---
+title: "Building Aether: Inside a Go Compiler"
+description: A compiler for a subset of Go, written in Go, that produces static Linux x86-64 executables through its own IR, SSA optimizer, register allocator, backend and runtime. How each stage works, what it reuses, how it's tested against gc, and what it still can't compile.
+date: 2026-11-29
+tags: [go, compilers, amd64, runtime, systems]
+published: true
+project: Aether
+github: https://github.com/stevenstank/aether
+projectHref: /projects#aether
+---
+
+# i built a go compiler in go
+
+i use a lot of things every day without really knowing how they work. code is one of them. i write something, i press run, and it does what i asked. somewhere between the words i typed and what my laptop actually did, there's a whole process i had never seen.
+
+and that kept bugging me. not in a bad way. it was more like reading about something from a world that isn't yours and wanting to know how it works anyway. i didn't need to know. i just wanted to.
+
+by now i know that reading about something only gets me halfway. the other half comes from building it, getting it wrong, and finding out why. that's how bolt, forge and atlas happened, and it's how this one happened too.
+
+so for 35 days, i built the thing that sits in that gap. the program that takes what people write and turns it into something a computer can actually run.
+
+it's called **aether**.
+
+most of this post is about how it works inside, one piece at a time. some of it gets pretty deep. but all of it started with one simple question: what actually happens to the code i write?
+
+## so, what is aether?
+
+aether is a compiler for a subset of go, written in go. you give it a go program, and it gives you back a static linux x86-64 executable. <a href="https://github.com/stevenstank/aether" class="project-link" target="_blank" rel="noopener noreferrer">the source is on github ↗</a>
+
+```bash
+go build -o aether ./cmd/aether
+./aether check prog.go           # is this program inside the subset?
+./aether build -o prog prog.go   # compile, assemble and link
+./prog
+```
+
+behind that one `build` command, aether type-checks the program, turns it into its own intermediate representation, converts that to ssa form, optimizes it, allocates registers, picks x86-64 instructions, lays out stack frames, and writes out assembly. then gnu `as` and `ld` turn that assembly into an elf binary, linked against a runtime that has no libc and none of go's own runtime in it.
+
+<div class="facts">
+<div class="fact"><b>798 / 1,005</b><span>of go's own <code>// run</code> tests produce exactly gc's output</span></div>
+<div class="fact"><b>0</b><span>of those 1,005 miscompiled. the other 207 are rejected as unsupported</span></div>
+<div class="fact"><b>2</b><span>external tools in the build path: gnu <code>as</code> and <code>ld</code></span></div>
+<div class="fact"><b>0</b><span>dependencies outside the standard library</span></div>
+</div>
+
+it doesn't do everything itself, and i want to be clear about that from the start. parsing and type checking are go's own `go/parser` and `go/types` packages. turning assembly text into machine code bytes is gnu `as`, and linking is gnu `ld`. everything in between is aether: the subset gate, generics, lowering, the ir, the interpreter, ssa, the optimizer, register allocation, instruction selection, frames, the calling convention, the assembly, and the runtime (startup, stacks, the heap and garbage collector, the scheduler, panics).
+
+<div class="callout callout--limit">
+<span class="callout-title">a subset of go, not a replacement for gc</span>
+<p>aether is not a replacement for gc, the official go compiler. it accepts a declared subset of the language and standard library, and rejects everything else with an explicit <code>unsupported</code> error instead of guessing. a program aether accepts should behave like gc's build of it, but plenty of real go programs are outside what it accepts, and its code is generally slower than gc's.</p>
+</div>
+
+## why build a go compiler?
+
+i wanted to understand how compilers actually work.
+
+you can read about compilers for a long time. lexers, parsers, ssa, register allocation, calling conventions. it all makes some sense on paper. but reading only takes you so far. once you're the one who has to make a program actually run, you find out how much complexity hides behind every small detail, and why each of those details matters.
+
+i picked go because i was already comfortable with it (and with typescript), and because go has things i really wanted to understand from the inside, mostly goroutines and channels. how does `go f()` actually work when there's no magic underneath? what is a channel in memory?
+
+and compiling go itself, instead of some toy language i made up, was the challenge. i wanted to see how a real go program becomes machine code, what happens to it at every step, and how source code ends up as something a processor can execute.
+
+when i started, i had a general direction: a meaningful subset of go that compiles to native executables. i didn't have the whole scope mapped out. the first version accepted one file with one function, `int` variables and `println`. everything after that, functions, strings, slices, maps, interfaces, the garbage collector, goroutines, the standard library, got added as i kept running into parts of the language and the runtime i wanted to understand next.
+
+## the pipeline
+
+this is the whole path from a `.go` file to an executable:
+
+<div class="diagram">
+<div class="diagram-title">aether build, stage by stage</div>
+<div class="nodes">
+<div class="node"><b>go/parser + go/types</b><span>reused: parse, type-check, constants</span></div>
+<div class="node"><b>monomorphization</b><span>generic code copied per instance, checked again</span></div>
+<div class="node"><b>range-over-func</b><span>iterators rewritten into ordinary calls</span></div>
+<div class="node"><b>subset gate</b><span>default-deny: is every construct supported?</span></div>
+<div class="node"><b>lowering</b><span>typed syntax tree to aether's ir</span></div>
+<div class="node"><b>verifier</b><span>checks every ir invariant</span></div>
+<div class="node"><b>ssa + optimizer</b><span>promotion, constant folding, dead code</span></div>
+<div class="node"><b>amd64 backend</b><span>registers, instructions, frames, calls</span></div>
+<div class="node node--accent"><b>as + ld</b><span>assembly to a static elf executable</span></div>
+</div>
+<div class="diagram-caption">next to the verifier there's also a reference interpreter that runs the ir directly. it's not part of the build, it's a test oracle. <code>aether check</code> stops after the verifier, <code>aether build</code> keeps going.</div>
+</div>
+
+the driver that runs those stages is small enough to read in one go. this is the part before the backend:
+
+`cmd/aether/check.go`
+
+```go
+func compileGOROOT(srcs []source) (*ir.Program, []diag.Diagnostic, error) {
+	// ... names and fsrcs are built from srcs here.
+	if ds := gate.Files(names); len(ds) > 0 {
+		return nil, ds, nil
+	}
+	program, ds, err := frontend.Load(token.NewFileSet(), fsrcs, frontend.Stages{Precheck: gate.Precheck, Prepare: mono.Instantiate, Reject: gate.Reject,
+		Desugar: func(p *frontend.Package) []diag.Diagnostic { return rangefunc.Rewrite(p, gate.Reject) }})
+	if err != nil || len(ds) > 0 {
+		return nil, ds, err
+	}
+	for _, pkg := range program.Packages {
+		if ds := gate.Check(pkg); len(ds) > 0 {
+			return nil, distinct(ds), nil
+		}
+	}
+	prog, ds := lower.LowerProgram(program)
+	if len(ds) > 0 {
+		return nil, ds, nil
+	}
+	if ds := verify(prog, names[0]); len(ds) > 0 {
+		return nil, ds, nil
+	}
+	return prog, nil, nil
+}
+```
+
+every stage runs only if the earlier ones reported nothing. and stages after the gate are never allowed to say "unsupported" or "invalid". if lowering hits something it doesn't expect, that's a bug in aether, and it's reported as an `internal` error, not blamed on the program.
+
+the package boundaries are enforced too. a test runs `go list -deps` and fails if `internal/ir` or `internal/amd64` imports any `go/*` package. the backend only ever sees aether's ir. it has no idea what a go syntax tree looks like.
+
+## the frontend, and the part i didn't write
+
+aether reuses `go/parser` and `go/types` for parsing and type checking.
+
+writing my own go type checker would have been a whole separate project, and a worse version of one that already exists in the standard library. the things i actually wanted to learn were further down: the ir, the backend, the runtime. so the frontend is reused, and aether owns everything after it.
+
+what aether does own here is the **loader**. it reads the files of `package main`, finds the module's own packages through the nearest `go.mod`, and compiles the standard library from source, from `$GOROOT/src`, which has to be go1.26. there's no precompiled standard library. when you import `fmt`, aether compiles `fmt` and everything it imports, every time.
+
+some standard library packages can't be compiled like that, because they depend on gc's runtime, its assembly, or `//go:linkname` tricks. for those, aether ships its own go source, embedded from `internal/frontend/_overlay/`. `runtime`, `os`, `sync`, `sync/atomic`, `reflect` and `iter` are fully replaced by aether's versions. others keep goroot's files with a few swapped out.
+
+after loading, every package except `main` gets pruned down to what `main` can actually reach. this matters more than it sounds. `fmt` alone pulls in a lot of code, and some of it uses things aether doesn't support. if aether reported all of that, programs would get rejected for library code they never call. so the gate only sees the code your program can reach.
+
+two smaller stages run before the gate:
+
+- **generics are monomorphized.** every instance of a generic function or type is copied with the type arguments written in, and type-checked again. so `Max[int]` and `Max[string]` become two ordinary functions, named the way gc names them. this is simple and it means nothing downstream ever has to know generics exist. the cost is code size, and a limit of 1,000 instances.
+- **range over functions is desugared.** `for x := range seq` over an iterator is rewritten into a call of the iterator with a function literal, with `break`, `continue` and `return` handled through a state variable. after that, later stages only see ordinary code.
+
+## the gate: saying no on purpose
+
+`go/types` accepting a program doesn't mean aether can compile it. so between type checking and lowering there's the subset gate, and it's **default-deny**. a construct is supported only if the gate has a rule that says so. anything without a rule falls into a catch-all and gets rejected.
+
+`internal/gate/gate.go`
+
+```go
+	default:
+		c.reject(s, FeatStatement, fmt.Sprintf("statement %T", s))
+	}
+```
+
+every rejection names a feature from a fixed registry, and a test fails if that registry and the feature table in the docs ever disagree. the result looks like this:
+
+<div class="terminal">
+<div class="terminal-bar"><span></span><span></span><span></span><em>bash</em></div>
+<pre class="terminal-body"><code><b>./aether build -o cplx cplx.go</b>
+cplx.go:6:15: unsupported: complex arithmetic is not supported in subset S1 [complex-arithmetic]
+<span class="gap"></span><b>echo $?</b>
+3</code></pre>
+</div>
+
+(the "subset S1" in the message is left over from the first milestone. the docs say to read it as "the supported subset".)
+
+the exit codes are part of the contract, because tests depend on them: `1` for invalid go, `3` for valid go outside the subset, `4` for a compiler bug, `5` when `as` or `ld` is missing or fails. the difference between `3` and `4` is the whole point. "i don't support this yet" is an honest answer. "i crashed" is a bug.
+
+the contract the gate gives the rest of the compiler is: **if the gate accepts a program, lowering can handle every construct in it.** that one rule is why the later stages can be strict.
+
+## the ir
+
+the ir (intermediate representation) is aether's own language in the middle. a program is a list of functions. a function is a list of basic blocks. a block is a list of instructions that ends in exactly one terminator: a `jump`, a `branch`, a `ret`, or a `panic`. every value is one 64-bit word with a type: `bool`, `i8` to `i64`, `u8` to `u64`, `f32`, `f64` or `ptr`.
+
+why not generate assembly straight from the syntax tree? because then there's nowhere in the middle. no place to optimize, nothing to test separately, and no way to tell whether a bug is in "understanding go" or in "generating x86". the ir splits the compiler in half.
+
+here's a small function:
+
+```go
+func sum(n int) int {
+	total := 0
+	for i := 0; i < n; i++ {
+		total += i
+	}
+	return total
+}
+```
+
+and this is what lowering turns it into. it's the real output of aether's ir printer:
+
+```text
+func sum(i64) i64 @sum.go:3:6
+  slot s0 n i64 @3:10
+  slot s1 total i64 @4:2
+  slot s2 i i64 @5:6
+b0:
+  v0 = param 0 @3:10
+  store s0, v0 @3:10
+  v1 = const 0 @4:11
+  store s1, v1 @4:2
+  v2 = const 0 @5:11
+  store s2, v2 @5:6
+  jump b1 @5:2
+b1:
+  v3 = load s2 @5:14
+  v4 = load s0 @5:18
+  v5 = lt v3, v4 @5:16
+  branch v5, b2, b3 @5:2
+b2:
+  v6 = load s1 @6:3
+  v7 = load s2 @6:12
+  v8 = add v6, v7 @6:9
+  store s1, v8 @6:3
+  jump b4 @7:2
+b3:
+  v12 = load s1 @8:9
+  ret v12 @8:2
+b4:
+  v9 = load s2 @5:21
+  v10 = const 1 @5:22
+  v11 = add v9, v10 @5:22
+  store s2, v11 @5:21
+  jump b1 @5:21
+```
+
+`b1` is the loop condition, `b2` the body, `b4` the `i++`, and `b3` the return. every variable is a **slot**, read with `load` and written with `store`. values never cross blocks. anything that needs to survive from one block to another goes through a slot. it's verbose, but it's very easy to produce, and very easy to check.
+
+and the `@5:16` on every line is a source position, so when something goes wrong in the backend, i can see exactly which piece of go it came from.
+
+lowering is where most of go's meaning gets decided. a few of the choices it makes:
+
+- **evaluation order is strictly left to right**, and no later pass is allowed to reorder a call, a panic check or a global access. the go spec leaves some of this unspecified, and gc actually evaluates all calls in a statement first. both are allowed, they just differ.
+- **strings** are a pointer and a length. **slices** are a pointer, a length and a capacity. **interfaces** are two words: a type descriptor or itab, and the data. **func values** are a pointer to a closure whose first word is a code address.
+- **anything whose address is taken, or that a closure captures, lives on the heap.** there's no escape analysis, so this is the simple and safe answer.
+- **every run-time check is explicit.** division by zero, shifts by a negative count, out-of-range indexes and nil dereferences are all branches to a `panic` terminator. so every ir operation is total. `div` never traps, because lowering already made sure the divisor isn't zero.
+- **maps, channels, the scheduler, string comparison, utf-8, panic printing** are not hand-written runtime code. they're ir functions that lowering adds to the program when it uses them. that sounds strange, but it means the interpreter and the native build run the exact same map and channel code.
+
+### the verifier
+
+`ir.Verify` checks every invariant of the ir and reports every violation, naming the function, block and instruction. every block is reachable and ends in exactly one terminator. operand types match each operation. calls match their callee's parameters. and in this load/store form, every `load` is preceded by a `store` on *every* path to it, which is a small dataflow analysis of its own.
+
+a verifier failure on lowered ir is always an `internal` error. it checks the shape of the ir, not its meaning. the meaning is what the next part is for.
+
+### the interpreter
+
+`internal/interp` runs ir directly. it has no command, nobody runs it by hand, and it has no performance goals at all. it exists only as a test oracle.
+
+the reason it's so useful is that it puts every failure on one side of the ir. if gc and the interpreter disagree, the problem is somewhere before the ir. if the interpreter and the native executable disagree, it's in the backend or the runtime. without it, a wrong answer from a compiled binary could be coming from anywhere.
+
+## the first backend, and the first executable
+
+the backend was the hardest part of the whole project for me.
+
+i didn't know assembly when i started aether. it was a completely different world from the go and typescript i was used to, one i'd only ever looked at from the outside. and honestly, i still wouldn't say i can sit down and write it by hand. what i had to learn was everything around it: what amd64 actually is, what registers are and how few of them you get, what a stack frame is, what a calling convention has to agree on, how instruction selection works, and how all of those connect into an executable that the kernel will run. i learned them one at a time, as each one became the thing blocking the next step.
+
+so the first backend was as simple as i could make it. every ir value got its own 8-byte cell in the stack frame, and every operation went through one register, `%rax`: load the operands from their cells, compute, store the result back. that path still exists today as `aether build -O0`.
+
+the first executable was basically aether's hello world. not literally `hello, world`, because at that point aether didn't know what a string was. the subset was one function, `int` variables and `println`. so it was this:
+
+```go
+package main
+
+func main() {
+	a := 6
+	b := 7
+	var c int = a*b - 2
+	c += 2
+	{
+		a := -a
+		println(a, c)
+	}
+	big := 9223372036854775807
+	big++
+	println(a, big)
+}
+```
+
+```text
+-6 42
+6 -9223372036854775808
+```
+
+the `big++` wraps around, because go's integers wrap and so do aether's. seeing that print the right thing from a binary that aether had generated was the moment it stopped feeling like an experiment and started feeling like an actual compiler.
+
+i also didn't want to just *believe* it. so the milestone test for that program proves where the binary came from. it builds the program with aether, keeps the work directory, and then the test harness itself, not aether, runs gnu `as` and `ld` on aether's assembly and the runtime sources and has to get an executable that is **byte-identical** to the one aether produced. so the executable is exactly gnu's tools applied to aether's output, and no go compiler was involved anywhere. two builds from different directories, with different output names and an extra environment variable, also have to be byte-identical. that test still runs on every full test run.
+
+## ssa, and why it came later
+
+the slot form is easy to produce, but it's terrible to generate fast code from. every variable lives in memory, and every use is a load.
+
+ssa (static single assignment) is the form that fixes that. every value is defined exactly once, and where two paths join with different values for the same variable, a **φ (phi)** instruction picks the right one depending on which edge you came from.
+
+aether doesn't produce ssa directly. lowering stays the same, and `ir.Promote` converts a function afterwards. it computes dominators (block a dominates block b if every path from the entry to b goes through a), places φs in the iterated dominance frontiers of each slot's stores, but only where the slot is actually live, and then renames everything by walking the dominator tree with a stack of current values per slot. that's the classic cytron et al. construction. the dominators use lengauer and tarjan, and the frontiers cooper, harvey and kennedy.
+
+this is the same `sum` after promotion. again, real output:
+
+```text
+func sum(i64) i64 ssa @sum.go:3:6
+b0:
+  v0 = param 0 @3:10
+  v1 = const 0 @4:11
+  v2 = const 0 @5:11
+  jump b1 @5:2
+b1:
+  v13 = phi i64, b0.0: v1, b4.0: v8 @4:2
+  v14 = phi i64, b0.0: v2, b4.0: v11 @5:6
+  v5 = lt v14, v0 @5:16
+  branch v5, b2, b3 @5:2
+b2:
+  v8 = add v13, v14 @6:9
+  jump b4 @7:2
+b3:
+  ret v13 @8:2
+b4:
+  v10 = const 1 @5:22
+  v11 = add v14, v10 @5:22
+  jump b1 @5:21
+```
+
+every slot, load and store is gone. `v13` is `total` and `v14` is `i`. at the loop head, `v14` is `0` if you came from the entry (`b0`), and `v11` (the incremented `i`) if you came around the loop from `b4`.
+
+the φ operands name their incoming edges explicitly, like `b4.0`, instead of just naming the predecessor block. that's because a `branch` can have both its targets be the same block, and then "which predecessor" isn't enough to tell the two edges apart. small thing, but the kind of thing that turns into a miscompilation if you don't think about it.
+
+i did ssa as an experiment first, before committing to it. on the 239-program test suite at the time, the interpreter gave identical results before and after promotion, static machine instructions fell 24.6%, and frame bytes fell 40.9%, with no function getting bigger. that was enough to make it the default.
+
+### the optimizer is small on purpose
+
+there are exactly two passes: constant folding and dead code elimination.
+
+here's folding on a function that is all constants after promotion:
+
+```go
+func answer() int { // curiosity doesn't really need a reason.
+	a := 6
+	b := 7
+	c := a * b
+	if c > 40 {
+		return c
+	}
+	return 0
+}
+```
+
+```text
+func answer() i64 ssa @fold.go:3:6
+b0:
+  v0 = const 6 @4:7
+  v1 = const 7 @5:7
+  v4 = mul v0, v1 @6:9
+  v6 = const 40 @7:9
+  v7 = gt v4, v6 @7:7
+  branch v7, b1, b2 @7:2
+b1:
+  ret v4 @8:3
+b2:
+  v9 = const 0 @10:9
+  ret v9 @10:2
+```
+
+after `opt.Fold`:
+
+```text
+func answer() i64 ssa @fold.go:3:6
+b0:
+  v4 = const 42 @6:9
+  jump b1 @7:2
+b1:
+  ret v4 @8:3
+```
+
+`6 * 7` became `42`, the branch on a constant became a jump, and the block that can never run was deleted.
+
+the reason there are only two passes is the rules every pass has to follow. no pass may change output, exit status, or the order of panics. no pass may assume signed overflow can't happen. and **every call is assumed to read and write all memory**, so no memory access ever moves across a call. that last rule is also what keeps goroutines correct later, because every channel operation is a call.
+
+every pass adds miscompilation risk, so the benchmarking rules say an optimization only gets added when a measurement shows the cost it targets, and the same measurement shows it helped afterwards.
+
+## register allocation
+
+after ssa, the values still all live in stack cells. register allocation is what moves them into registers.
+
+x86-64 has 16 general-purpose registers, which sounds like a lot until you start taking them away. `%rsp` and `%rbp` are the stack and frame pointers. `%rax`, `%rcx` and `%rdx` are reserved as scratch, because division, shifts, φ copies and the function prologue all need specific registers free. that leaves 11:
+
+`internal/amd64/regalloc.go`
+
+```go
+// allocRegs are the allocatable registers, in preference order.
+var allocRegs = [...]string{"%rbx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15"}
+```
+
+the allocator works directly on the ssa ir, with no separate machine-level ir. it computes liveness (which values are still needed at each point), and wherever more than 11 values would be live at once, it keeps the value with the fewest uses in its stack cell until the pressure fits. that's called spill-everywhere, and it's the simplest spilling strategy there is. then it colors the rest greedily, walking the dominator tree in order. in ssa, a value live at a point is live at every later definition that dominates it, so there's always a free register wherever no more than 11 values are live.
+
+and then there's the rule that shaped a lot of the rest of the compiler:
+
+```go
+// clobbers reports whether in calls out of the function: values live across
+// it cannot stay in registers.
+func clobbers(in *ir.Instr) bool {
+	switch in.Op {
+	case ir.Call, ir.CallInd, ir.Println, ir.Print, ir.Panic, ir.Alloc, ir.Move, ir.GoNew, ir.GoSwitch, ir.GoExit, ir.Sys:
+		return true
+	}
+	return false
+}
+```
+
+**no value lives in a register across a call.** anything still needed after a call stays in a stack cell.
+
+it's a real cost. a callee-saved register convention would be faster. but it's what makes the garbage collector possible without stack maps, which i'll get to. at any allocation, every live pointer is in memory where the collector can find it.
+
+<div class="callout callout--note">
+<span class="callout-title">the allocator doesn't trust itself</span>
+<p><code>checkAllocation</code> verifies every allocation independently. it tracks what each register holds by walking forward through the emitted code, and shares no code with the allocator. there are matching checkers for instruction selection, the calling convention and frame cells. they run on every function aether emits, and any failure is an <code>internal</code> error instead of a wrong binary.</p>
+</div>
+
+there's also a limit story here. the first version had no size limits, and on a generated test function with 1.1 million constants it ran out of memory and took the test machine down with it. now a function over 10,000 ir instructions stays in slot form, and one over 2,000 values after promotion gets no registers. those paths are slower but still correct. the spilling loop also got rewritten from rescanning to one forward pass, which took a function at the limit from 1 min 49 s to 171 ms.
+
+the measurement before shipping it, against ssa without registers: dynamic memory operations fell 50 to 99.8% on the nine benchmark workloads, and cpu time fell 18 to 70% on all nine. all of those numbers were measured on my machine, under wsl2.
+
+## the backend: from ir to assembly
+
+the backend emits gnu assembly in at&t syntax, where the destination comes last (`movq %rax, %rbx` copies rax *into* rbx). each instruction's code is preceded by a comment with the ir it came from, and that made debugging so much easier.
+
+this is the `sum` function from before, built with `-O0`. every value in a cell, everything through `%rax`. here's just the loop body:
+
+```text
+.L0.b2:
+	# v6 = load s1 @6:3
+	movq	-16(%rbp), %rax
+	movq	%rax, -32(%rbp)
+	# v7 = load s2 @6:12
+	movq	-24(%rbp), %rax
+	movq	%rax, -40(%rbp)
+	# v8 = add v6, v7 @6:9
+	movq	-32(%rbp), %rax
+	addq	-40(%rbp), %rax
+	movq	%rax, -48(%rbp)
+	# store s1, v8 @6:3
+	movq	-48(%rbp), %rax
+	movq	%rax, -16(%rbp)
+	# jump b4 @7:2
+	jmp	.L0.b4
+```
+
+ten instructions to do `total += i`, almost all of them moving things between memory and `%rax`.
+
+and this is the whole function, from the default build:
+
+```text
+main.sum:
+	movq	aether.stacklimit(%rip), %rax
+	addq	$8, %rax
+	cmpq	%rax, %rsp
+	jb	aether.stackoverflow
+	pushq	%rbp
+	movq	%rsp, %rbp
+.L0.b0:
+	# v0 = param 0 @3:10
+	# v1 = const 0 @4:11
+	# v2 = const 0 @5:11
+	# jump b1 @5:2
+	xorl	%ebx, %ebx
+	xorl	%esi, %esi
+.L0.b1:
+	# v13 = phi i64, b0.0: v1, b4.0: v8 @4:2
+	# v14 = phi i64, b0.0: v2, b4.0: v11 @5:6
+	# v5 = lt v14, v0 @5:16
+	# branch v5, b2, b3 @5:2
+	cmpq	%rdi, %rsi
+	jge	.L0.b3
+.L0.b2:
+	# v8 = add v13, v14 @6:9
+	addq	%rsi, %rbx
+	# jump b4 @7:2
+	jmp	.L0.b4
+.L0.b3:
+	# ret v13 @8:2
+	movq	%rbx, %rax
+	movq	%rbp, %rsp
+	popq	%rbp
+	ret
+.L0.b4:
+	# v10 = const 1 @5:22
+	# v11 = add v14, v10 @5:22
+	addq	$1, %rsi
+	# jump b1 @5:21
+	jmp	.L0.b1
+```
+
+`total` is in `%rbx`, `i` is in `%rsi`, and `n` arrived in `%rdi`. the loop body is one `addq`. a few things are going on in there.
+
+### instruction selection
+
+the φs emit no code at all. they're just locations, and the edges into them copy values into place. that's why `v1` and `v2` become `xorl` into the φs' registers in the entry block.
+
+instruction selection adds two things on top of that. **immediates**: a constant that fits in a sign-extended 32-bit immediate has no location at all, so `i++` is `addq $1, %rsi` instead of loading `1` somewhere first. and **fused branches**: a comparison whose only use is the branch right after it doesn't produce a `0` or `1` value. `lt` plus `branch` becomes one `cmpq` and one `jge`.
+
+there are also details you only find out about by getting them wrong. x86's `idivq` faults on `MinInt / -1`, but in go that's just `MinInt`, so signed division by `-1` avoids `idivq`. and x86 masks shift counts to 6 bits, while in go shifting a 64-bit value by 64 or more gives 0 (or the sign fill for `>>`), so oversized shift counts are handled with `cmov`.
+
+one result here i still can't explain. instruction selection cut dynamic instructions by 21 to 73% on all nine workloads, and cpu time fell 11 to 36% on six of them. but `b08_ackermann` got **20% slower**, despite running 36% fewer instructions. it's sensitive to block alignment, but alignment doesn't remove the difference, and without hardware performance counters in my environment i couldn't find the cause. it's recorded as unresolved, not explained away.
+
+### the stack check
+
+every function starts with those four lines before `pushq %rbp`:
+
+```text
+	movq	aether.stacklimit(%rip), %rax
+	addq	$8, %rax
+	cmpq	%rax, %rsp
+	jb	aether.stackoverflow
+```
+
+before writing anything to the stack, the function checks that its whole frame fits above the stack limit. if it doesn't, it jumps to `aether.stackoverflow`, which prints `fatal error: stack overflow` and exits with status 2. so stack overflow is detected by the code itself, not by hitting a guard page, which ended up mattering a lot for goroutines.
+
+### frames and the calling convention
+
+a frame looks like this:
+
+```text
+ 8(%rbp)                  return address
+ 0(%rbp)                  saved %rbp
+-8(%rbp) ...              slot words, then value cells, then local memory objects
+ ... (%rsp)               outgoing area (calls that pass words in memory)
+```
+
+values that are never live at the same time share a cell, colored the same way the allocator colors registers. before that, a large function's frame could be kilobytes, and recursing through it overflowed the stack at a fraction of gc's depth.
+
+there are two calling conventions. **abi-s0**, used by `-O0`, passes every argument and result on the stack: the callee reads argument `i` at `16+8i(%rbp)`. you can see it in the `-O0` build, where `n` is read from `16(%rbp)` and the result is written to `24(%rbp)`.
+
+**abi-r1**, the default, puts the first six arguments in `%rdi`, `%rsi`, `%r8`, `%r9`, `%r10` and `%r11`, and a single result in `%rax`. those aren't the registers the system v abi uses, and that's on purpose. `%rax` can't be an argument because the stack check needs it free at entry, and `%rcx` and `%rdx` are reserved scratch. this is `main` calling `sum(10)`:
+
+```text
+	# v1 = call sum, v0 @12:10
+	movl	$10, %edi
+	call	main.sum
+	movq	%rax, -8(%rbp)
+	# println v1 @12:2
+	movq	-8(%rbp), %rdi
+	call	aether.printint
+	call	aether.printnl
+```
+
+the result comes back in `%rax` and goes straight into a stack cell, because `println` is a call and nothing stays in a register across a call.
+
+the moves into argument registers at a call site are a **parallel copy**. if `a` has to go into `%rsi` and `b` into `%rdi`, but `a` is currently in `%rdi` and `b` in `%rsi`, you can't just do the moves one by one. aether emits each move once nothing still needs to read its destination, and breaks the cycles that remain by saving one value in `%rax`.
+
+before abi-r1 shipped, i wrote down what it had to achieve first: at least 10% less cpu time on three specific workloads and 5% on a fourth, measured as the median over eight different code offsets, with no workload more than 2% slower. the eight offsets were there because code placement alone had moved some workloads by up to 57%. it met all of them. the best one, `b08`, took 0.716 of its old time.
+
+### assembling and linking
+
+the last step really is just two tools:
+
+```bash
+as --64 -o prog.o prog.s
+as --64 -o <file>.o <file>.s      # each runtime file, in name order
+ld -static -nostdlib -e _start -o a.out prog.o <runtime objects>
+```
+
+i decided early that gnu `as` and `ld` are allowed to stay permanently. aether makes every decision that determines the generated program: instruction selection, register allocation, stack layout, calling convention, symbol names, data layout, the runtime. `as` only encodes that into bytes, and `ld` only links. writing my own x86 encoder and elf writer would have been a lot of code that changes no decision about the program.
+
+the tools run with fixed arguments, `LC_ALL=C` as the only environment variable, and fixed relative file names, and the assembly contains no paths or timestamps. that's what makes the byte-identical builds possible. `internal/toolchain` is the only package in aether allowed to start a process at all, and another dependency test checks that.
+
+## the runtime
+
+a go program needs a lot more than its own functions to run. something has to set up the stack, allocate memory, collect garbage, switch goroutines and print panics. in gc that's go's runtime. aether can't use it, because it depends on gc's abi and gc's metadata. and it doesn't link libc either.
+
+so the runtime is aether's own, in three parts:
+
+- **assembly files** in `internal/amd64/rt/`, embedded into the compiler: `start.s` (process entry, system calls, most panic helpers), `print.s`, `float.s` and `pow10.s` (printing, including gc's shortest float format), `heap.s` (the allocator and collector), `slice.s` (`memmove` and bounds panics), `goroutine.s` (stacks and the context switch), and `preempt.s`.
+- **go code** in the overlay packages, like aether's own `runtime`, `sync` and `os`, compiled by aether like any other package.
+- **generated ir**: the scheduler, channels, maps, defer and panic handling, emitted by lowering.
+
+the boundary between compiled code and the assembly runtime is a fixed table of symbols. compiled code can only call what's in it, and the runtime can only assume what it says. for example, `aether.alloc` returns `%rdi` new zero bytes in `%rax`, 8-byte aligned, preserves `%rbx`, `%rbp` and `%r12` to `%r15`, and uses at most 256 bytes below `%rsp`.
+
+`_start` maps a main stack of at least 256 mib, saves `argc`, `argv` and `envp`, opens `/dev/null` on any of file descriptors 0 to 2 that are closed, runs package initialization, calls `main.main`, and exits 0.
+
+panics are explicit too. in a program that has a `defer` anywhere, every call of a function that might panic is followed by a check of a global, `.unwinding`. if it's set, the function jumps to its exit, runs its deferred calls, and passes the panic up to its caller. no hardware fault handling, no unwind tables, no `setjmp`-style jump. it costs a load and a branch after those calls, and programs without `defer` don't pay it at all. and it means `defer`, `panic` and `recover` are all plain ir that the interpreter runs too.
+
+## memory and garbage collection
+
+there's no escape analysis in aether, so every variable whose address is taken lives on the heap. that makes the allocator matter a lot.
+
+the first heap was a bump allocator. hand out memory by moving a pointer forward, and never free anything. it was enough to get pointers, slices and strings working. the garbage collector came in a later phase.
+
+the collector is **conservative, non-moving, stop-the-world mark-sweep**, written in `heap.s`. the heap is one 64 gib `MAP_NORESERVE` reservation (address space, not memory) split into 8 kib pages, with 32 size classes from 16 to 4096 bytes and runs of pages for larger objects. every object has an 8-byte header with allocated, marked and noscan bits.
+
+the start of the allocator looks like this:
+
+`internal/amd64/rt/heap.s`
+
+```text
+aether.alloc:
+	pushq	$1			# the header: allocated
+.Lalloc:
+	testq	%rdi, %rdi
+	jz	.Lzero
+	# ... first use sets up the heap
+1:	movq	.Lallocated(%rip), %rax
+	cmpq	.Lnextgc(%rip), %rax
+	jb	2f
+	call	.Lgc
+```
+
+if enough bytes have been allocated since the last collection, it collects before allocating. "enough" is the larger of 4 mib and the live bytes left after the last collection, which is the same idea as gc's default `GOGC=100`.
+
+"conservative" is the important word. a precise collector knows exactly which words in memory are pointers, which needs stack maps from the compiler for every point where a collection can happen. aether's backend doesn't produce those. so the collector treats **every aligned word** in its roots as a possible pointer, to anywhere inside an object. the roots are every goroutine's stack and `.bss` (global variables). if a word happens to look like a pointer into an object, that object stays alive.
+
+this is where the register rule pays off. a conservative collector scans memory, not registers. if a heap pointer lived only in a register across a call to `aether.alloc`, the collector wouldn't see it and would free a live object. and that can't happen, because no value lives in a register across a call. at every allocation, every live value is in a stack cell or in memory. that's the whole reason a collector could be added without changing the ir, lowering, the backend or the calling convention.
+
+objects that can't hold pointers (string bytes, rune arrays, values of pointer-free types) are allocated as **noscan**, so the collector marks them but doesn't read their words. getting that flag wrong would be a missing root, so the check errs toward scanning.
+
+<div class="callout callout--gotcha">
+<span class="callout-title">making gc bugs loud</span>
+<p>a missing root doesn't crash right away. the object gets freed, something else reuses the memory, and much later a completely unrelated value is wrong. so <code>AETHER_GCSTRESS=1</code> makes collections happen very often and fills every freed object with <code>0xdeadbeefdeadbeef</code>. <code>TestGCStress</code> runs every corpus program and every program generator under it. a missing root shows up as wrong output or a crash, close to the actual cause.</p>
+</div>
+
+the trade-offs are real. a word that only looks like a pointer keeps an object alive, so memory use differs from gc's. objects never move, so there's no compaction. and the heap stays below about twice the live bytes plus 4 mib, plus fragmentation. none of it changes what a program prints, only how much memory it uses.
+
+## goroutines, channels and select
+
+this is the part i was most curious about when i started.
+
+**all goroutines run on one os thread.** that's the biggest simplification in aether. it means only one goroutine runs at a time, and switching happens at known points: inside channel operations, `select`, `sync` waits, `Gosched`, when a goroutine ends, and at preemption points. every execution is sequentially consistent, which satisfies the go memory model for every program, including racy ones.
+
+### stacks
+
+the main goroutine runs on the stack `_start` maps. every other goroutine gets a **64 mib slot** inside one 8 tib region reserved with `MAP_NORESERVE` on the first `go` statement. that's 131,072 slots. the top 64 bytes of each slot are the goroutine's record: its saved `%rsp`, whether it's live, a free-list link, its stack limit and its stack top.
+
+why not growable stacks like gc? because growing a stack by copying it means fixing every pointer into it, which needs exact pointer maps. segmented stacks have the hot-split problem. and one `mmap` per goroutine would hit linux's `vm.max_map_count` at around 32,000 goroutines. one big reservation with fixed slots avoids all of that, and there are no guard pages between slots because the prologue's stack check already catches overflow.
+
+### the context switch
+
+switching goroutines comes down to this:
+
+`internal/amd64/rt/goroutine.s`
+
+```text
+aether.goswitch:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	movq	aether.gcur(%rip), %rax
+	testq	%rax, %rax
+	jnz	1f
+	leaq	aether.g0(%rip), %rax
+1:	movq	aether.stacklimit(%rip), %rcx
+	movq	%rcx, 24(%rax)
+	movq	aether.stacktop(%rip), %rcx
+	movq	%rcx, 32(%rax)
+	movq	%rsp, (%rax)		# after the call below returns, nothing
+	call	.Ltarget		# is written below it
+	movq	(%rax), %rsp
+.Lpop:
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+```
+
+push the callee-saved registers onto the current goroutine's own stack, save its stack limit, stack top and `%rsp` into its record, switch `%rsp` to the target goroutine's saved stack pointer, pop *its* registers, and `ret`. that `ret` returns into wherever the other goroutine was when it switched away. a goroutine is really just a stack and a saved stack pointer.
+
+and because a parked goroutine has pushed its registers onto its own stack, everything it holds is in `[saved %rsp, top)`, which is exactly the range the collector scans for it.
+
+### the scheduler is ir, not assembly
+
+there are only three goroutine primitives in the runtime: `gonew` (make a goroutine), `goswitch` (switch to one) and `goexit` (end the current one). the scheduler itself and every channel operation are **generated ir**, so the interpreter and the native build run the same scheduling code and pick the same order.
+
+the policy follows gc with one processor. a goroutine that's started or woken goes to `runnext`, and whatever was there moves to the back of the run queue. a goroutine that blocks hands over to `runnext`, or else the head of the queue. if nothing is runnable and no timer or file descriptor can wake anything, the program is deadlocked:
+
+<div class="terminal">
+<div class="terminal-bar"><span></span><span></span><span></span><em>bash</em></div>
+<pre class="terminal-body"><code><b>cat dead.go</b>
+package main
+<span class="gap"></span>func main() {
+	ch := make(chan int)
+	ch &lt;- 1
+}
+<span class="gap"></span><b>./aether build -o dead dead.go &amp;&amp; ./dead</b>
+fatal error: all goroutines are asleep - deadlock!
+<span class="gap"></span><b>echo $?</b>
+2</code></pre>
+</div>
+
+a channel is a heap header with a ring buffer and fifo queues of waiting goroutines, using gc's algorithm: if a partner is already waiting, the value is handed over directly. `select` evaluates its operands once in source order, and among the ready cases it picks one uniformly with a fixed-seed generator, so runs are reproducible.
+
+a small worker pool, to show it all together:
+
+```go
+func worker(id int, jobs <-chan int, results chan<- int) {
+	for j := range jobs {
+		results <- j * j
+	}
+}
+```
+
+with three workers and five jobs, it prints `sum of squares: 55`, same as gc.
+
+### preemption
+
+with one thread and switches only at known points, a goroutine running a tight loop would never let anything else run. so there's cooperative preemption.
+
+`preempt.s` installs a `SIGURG` handler and a timer on the process's cpu-time clock that fires every 10 ms. the handler doesn't switch anything itself. it only records that a preemption was requested, and the compiled code checks for that request at the head of every loop iteration. this is the `worker` function above, from the real build:
+
+```text
+main.worker:
+	movq	aether.stackguard(%rip), %rax
+	addq	$40, %rax
+	cmpq	%rax, %rsp
+	jb	.L304.g
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$32, %rsp
+	movq	%rsi, -8(%rbp)
+	movq	%r8, -16(%rbp)
+	# ...
+.L304.b1:
+	# preempt @6:2
+	cmpb	$0, aether.preemptreq(%rip)
+	jne	.L304.p0
+.L304.r0:
+	# v6 = addr m0 @6:2
+	leaq	-24(%rbp), %rsi
+	# v7 = call .chanrecv, v1, v6 @6:2
+	movq	-8(%rbp), %rdi
+	call	main..chanrecv
+```
+
+there's a lot in that small piece:
+
+- the loop head `b1` starts with `cmpb $0, aether.preemptreq(%rip)`. that's the whole cost of preemption per iteration: one load, compare and branch.
+- the prologue checks against `aether.stackguard` instead of `aether.stacklimit`. recursion without loops needs preempting too, and the prologue already loads a word and compares it. so when preemption is requested, the signal handler poisons the guard (it sets it to bit 63 alone), and the next function entry "fails" its stack check and goes to a stub that checks whether it's a real overflow or a preemption request. preemption at every function entry, for free.
+- `jobs` and `results` arrive in `%rsi` and `%r8` (arguments 1 and 2 under abi-r1) and get stored to cells straight away, because they're needed after the calls in the loop.
+- `<-jobs` is `call main..chanrecv`, an ir function lowering generated. names starting with a `.` can't clash with any go identifier.
+
+why not preempt at any instruction like gc does? that needs to know the state of the frame at every instruction, and aether doesn't record that. why not a counter at every back edge? that adds a store-to-load dependency on every iteration. the flag check is cheap and doesn't need either. programs without goroutines have their preemption points removed completely.
+
+## what go it actually compiles
+
+most of the language, at this point:
+
+- every basic type, with complex numbers as values but **without arithmetic**
+- arrays, structs, pointers, slices, strings, maps
+- methods, interfaces, type assertions, type switches, embedding
+- func values and closures
+- generics, by monomorphization
+- `defer`, `panic` and `recover`, with gc's panic messages and `[recovered]` marks
+- goroutines, channels, `select`
+- range over integers, slices, strings, maps, channels and functions
+- multiple files and packages, `init` functions
+
+and a big chunk of the standard library, compiled from goroot's source: `fmt`, `strings`, `strconv`, `sort`, `slices`, `maps`, `math`, `time`, `encoding/json`, `os` files and directories, `net`, and `net/http` with tls. the network poller is epoll, polled by the scheduler.
+
+so the actual hello world works now:
+
+<div class="terminal">
+<div class="terminal-bar"><span></span><span></span><span></span><em>bash</em></div>
+<pre class="terminal-body"><code><b>./aether build -o hello hello.go &amp;&amp; ./hello</b>
+hello, world</code></pre>
+</div>
+
+that build takes about a second on my machine. aether compiles `fmt` and everything it imports from source on every build, which is probably where most of that time goes.
+
+**reflection** deserves its own note. `fmt` and `encoding/json` need `reflect`, and gc's `reflect` depends on gc's type metadata. so aether has its own `reflect`, over its own type descriptors, covering what `fmt`, `encoding/json`, `xml` and `gob` use. full type descriptors are only emitted for programs that import `reflect` or `internal/reflectlite`. `Value.Call` and `MakeFunc` aren't supported.
+
+## testing: never silently miscompile
+
+for a compiler, the worst outcome isn't a crash or a rejection. it's a program that compiles fine and then quietly does the wrong thing. so the first rule of the test suite is: never silently miscompile. an explicit `unsupported` is always acceptable. a wrong answer never is.
+
+the full suite takes about 37 minutes.<sup><a href="#footnote-1" id="footnote-ref-1">1</a></sup> here's what's in it.
+
+### the corpus
+
+`cmd/aether/testdata/check` has 211 small go programs. each one declares what's supposed to happen to it in a header:
+
+```go
+// aether:expect run
+// aether:expect unsupported <feature>
+// aether:expect invalid
+```
+
+each has a reviewed golden file with the exact diagnostics, and every `run` program also has a reviewed golden of its lowered ir, so any change to lowering shows up as a diff someone has to look at.
+
+### three-way differential testing
+
+for every program expected to run, the test builds it with gc (only as a reference, never to build the program under test), runs it in aether's interpreter, and builds and runs it natively with aether. stdout, stderr and exit status all have to match across all three.
+
+on top of the corpus, `TestDifferentialAgainstGc` generates 200 random programs from seeds, using every construct of the core subset with values chosen to wrap around, divide by zero and shift by negative or oversized counts, so some of them are supposed to panic. there are separate generators for aggregates, pointers, slices, strings, methods, closures, interfaces, maps, generics and channels.
+
+the comparison only normalizes the documented divergences from gc. aether prints the panic message but no goroutine traceback, so for a panicking program only the `panic:` lines are compared. test programs also never depend on the places where aether and gc are both right but different, like evaluation order or map iteration order (aether's is insertion order).
+
+`-O0` is a second build to compare against too. `TestO0CrossCheck` builds a fixed suite both ways, and the results have to be identical to each other and to gc.
+
+### negative controls
+
+a test suite that passes doesn't prove much on its own. maybe it would pass with a broken compiler too.
+
+so `TestNegativeControls` plants known bugs into a copy of the module (never the working tree) and requires specific tests to fail:
+
+`cmd/aether/controls_test.go`
+
+```go
+	{name: "4.1 setb for signed less", file: "internal/amd64/amd64.go",
+		old: `ir.Lt: "setl"`, new: `ir.Lt: "setb"`,
+		pkg: "./internal/amd64", run: "^TestNativeControlFlow$", want: []string{`--- FAIL: TestNativeControlFlow`}},
+```
+
+`setl` is "set if less" for signed numbers, and `setb` is "set if below", the unsigned version. swap them, and `-1 < 0` becomes false, because `-1` as unsigned is a huge number. it's exactly the kind of one-letter bug a backend can have. the control proves the tests would actually catch it. there are controls for branch targets, condition codes, division and shift special cases, initialization order, the stack check, instruction selection and abi-r1's copies.
+
+### go's own test suite
+
+`TestGorootRun` takes every test in `$GOROOT/test` whose directive is exactly `// run`, builds it with aether, runs it, and compares against the expected output, the same way go's own test runner does.
+
+<div class="facts">
+<div class="fact"><b>1,005</b><span>tests run (3 more skipped for build constraints)</span></div>
+<div class="fact"><b>798</b><span>produce exactly gc's output</span></div>
+<div class="fact"><b>207</b><span>rejected as unsupported</span></div>
+<div class="fact"><b>0</b><span>bugs: no wrong output, crash or internal error</span></div>
+</div>
+
+that's 79.4%. the result for every single test is in a reviewed golden file, so any change in any test's class fails until someone looks at it. of the 207 rejections, 114 are a standard library package that doesn't compile under aether, and 26 are `println` of a type aether can't print. the rest are spread over things like body-less functions, directives and complex arithmetic.
+
+### fuzzing
+
+there are three fuzz targets. `FuzzCheck` throws arbitrary input at the frontend and gate: it must never panic or produce an internal error, and anything accepted gets lowered, verified and interpreted. `FuzzGenerated` fuzzes the program generator's seed, so nearly every input goes all the way to a native build. `FuzzGC` runs allocation-heavy programs under gc stress.
+
+fuzzing taught me a few things about the fuzzer itself. go's fuzz worker panics if one call takes over 10 seconds. each `FuzzGenerated` input takes about 2 seconds alone, and each worker keeps about 3 cpus busy, so running one worker per cpu made workers die on inputs that passed fine on replay. that's why the fuzz script uses 3/8 of the cpus by default. also, never pipe fuzz output through `tail`. a failure message got lost that way once, and there's no way to know now what it was.
+
+the last runs were `FuzzCheck` for 60 s, `FuzzGenerated` for 35 minutes and `FuzzGC` for 10 minutes, 6 workers each, and all passed. a short `FuzzGenerated` run never even gets past baseline coverage, which is why it needs so long.
+
+### practical evaluations
+
+all of that tests programs written *for* the test suite. so i also wrote two sets of ten ordinary programs, without looking at what aether supports, and compared aether builds against gc.
+
+the first set built **3 of 10** at first, and every one of those ran identically to gc. the other seven were rejected cleanly, all because of standard library gaps. after adding the missing pieces (`errors.As`, `os` files, `math.Exp` and `Log`, and a few more), all ten built and passed 212 of 212 comparisons.
+
+but those fixes were aimed at exactly the programs they were measured on. so the second set was written fresh and frozen with a checksum, and the run script refuses to run if the sources change. its first run built **0 of 10**. `flag` alone blocked all ten. reflection-based encoders blocked six. range over functions, per-iteration loop variables and embedded interfaces blocked four. so the first evaluation's 10/10 didn't generalize, and the report says exactly that.
+
+that report pretty much became the to-do list. the later work added `flag`, the reflection the encoders need, range over functions, loop variables, `net`, `net/http` and more. the final run of the frozen set, on 2026-11-28, built all ten in both modes and passed **250 of 250** comparisons. that's a real result, but it's not the same as a blind one anymore, since the features were added after seeing those programs fail.
+
+<p id="footnote-1"><small><sup>1</sup> which is a long time to wait for a list of tests to say ok. some people are surprisingly patient with things they never had to understand. <a href="#footnote-ref-1">↩</a></small></p>
+
+## the terminal ui
+
+the last thing i built was `aether tui`. it's a terminal ui over `check` and `build`: a file explorer, a source view with go syntax highlighting, the build flags, each step of a build as it runs (read sources, check, optimize and emit, assemble, link, write executable), and diagnostics linked to their source lines.
+
+the rule for it was that it can't be a second compiler. `internal/tui` imports nothing from aether except the diagnostics package, and it compiles through a runner that calls the same functions as `check` and `build`, in process. so the diagnostics and exit codes are exactly the cli's, and a test checks that.
+
+it uses only the standard library. no tui framework, no `golang.org/x/term`. raw mode, the alternate screen, mouse reporting (sgr and x10), `SIGWINCH` redraws and 256 or 24-bit color are all done directly, with the terminal ioctls limited to one file. only rows that changed get rewritten, inside a synchronized update, so it doesn't flicker. it restores the terminal on every exit, including a panic and `SIGTERM`, `SIGHUP` or `SIGINT`.
+
+it has limits too. it doesn't run the built program, because the only package allowed to start processes is `internal/toolchain`. it can't edit files or cancel a build. a panic in a goroutine other than the event loop ends the process without restoring the terminal. and the rendering is tested on a cell grid, but the terminal layer itself (raw mode, signals) has no automated test.
+
+## what it can't do
+
+some of this is a deliberate simplification, and some of it just isn't built:
+
+- **no complex arithmetic**, no `runtime.SetFinalizer`, no `runtime.Caller` or stack traces, no `reflect.Value.Call` or `MakeFunc`, no packages outside the main module, and no cgo.
+- **one os thread** for all goroutines, preempted only at loop iterations and function entries.
+- **the collector is conservative and non-moving**, so memory use differs from gc's.
+- **panics print no goroutine traceback.**
+- **map iteration is insertion order**, not randomized. `append` grows capacity by its own rule. the main stack is 256 mib and goroutine stacks are 64 mib, so deep recursion overflows at a different depth than under gc.
+- **no escape analysis** (every address-taken variable is on the heap), **no scalar replacement** (arrays and structs always live in memory), and **no debug information**.
+- **linux x86-64 only.**
+
+and it's slower than gc. in the first practical evaluation, aether's optimized binaries took 1.3 to 2.8 times as long as gc's on most workloads, and an n-body float simulation took about 25 times as long, which points at floating point or field access through pointers. those were single runs from an evaluation at an earlier commit, not a proper benchmark, and the n-body case wasn't profiled.
+
+## what comes next
+
+honestly, all the phases i planned are done. there's no next phase on the roadmap right now.
+
+but the places i'd look at if i keep going are pretty clear from what's above. escape analysis, so not every address-taken variable goes to the heap. stack maps, which are what a precise or moving collector would need. real os threads, which would mean rethinking a lot of things that currently rely on one goroutine running at a time. and the two performance results i couldn't explain: `b08_ackermann` getting slower with fewer instructions, and n-body being 25 times slower.
+
+none of that is started. it's just where the interesting problems are.
+
+## what building it taught me
+
+before aether, a compiler was mostly a diagram in my head. source goes in, machine code comes out, and somewhere in the middle there's "optimization". it belonged to someone else's world, and i'd been using it for years without ever having to understand it.
+
+what i actually learned is that almost every stage is about agreeing on a contract with the next one. the gate promises lowering that every construct is handleable. lowering promises an ir the verifier accepts. the allocator promises the collector that no pointer hides in a register across a call. the prologue promises the runtime that the frame fits. and most of the work was writing those promises down and then building something that checks them, because a compiler that's wrong is worse than one that says no.
+
+i still don't think of myself as someone who writes assembly. but i understand now what a backend has to decide, why it has to decide it, and what breaks when it gets it wrong. that's what i wanted when i started.
+
+## if you're not a tech person
+
+a computer's processor doesn't understand go. it only understands very small, very simple instructions, like "add these two numbers" or "jump back to step 4".
+
+a compiler is a translator. it takes a program written in a language people can read, and translates it, step by step, into those tiny instructions. and it has to be perfect, because if the translation is even a little wrong, the program does the wrong thing and nobody tells you.
+
+**aether is my own translator for go.** it doesn't know every word of the language yet, and when it doesn't know something, it says so instead of guessing.
+
+and if you made it this far without most of this post meaning much to you, that's okay. most of it didn't mean much to me either, until i built it.
+
+that's probably the simplest way i can explain the entire project.
+
+thanks for reading.
+
+and to you, who somehow makes it to the end of these blogs, even when they're about things that have absolutely nothing to do with your world.
+
+i know you don't have to understand any of this. you don't have to know what a compiler does, why something took weeks to fix, or why i get excited about something as small as a program finally working.
+
+but you still read. you stay curious about something that isn't necessarily yours to understand. and i notice that.
+
+maybe you don't realise how much those little things mean to me, but they do.
+
+this one's for you.
