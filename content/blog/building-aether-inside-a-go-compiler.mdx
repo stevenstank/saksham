@@ -1,8 +1,9 @@
 ---
 title: "Building Aether: Inside a Go Compiler"
-description: A compiler for a subset of Go, written in Go, that produces static Linux x86-64 executables through its own IR, SSA optimizer, register allocator, backend and runtime. How each stage works, what it reuses, how it's tested against gc, and what it still can't compile.
+description: A compiler for a subset of Go, written in Go, that produces static Linux x86-64 executables through its own IR, SSA optimizer, register allocator, backend and runtime. How each stage works, what it reuses, how it's tested against gc, and the three final phases that focused on optimization.
 date: 2026-11-29
-tags: [go, compilers, amd64, runtime, systems]
+updated: 2026-12-07
+tags: [go, compilers, amd64, runtime, systems, performance]
 published: true
 project: Aether
 github: https://github.com/stevenstank/aether
@@ -22,6 +23,8 @@ so for 35 days, i built the thing that sits in that gap. the program that takes 
 it's called **aether**.
 
 most of this post is about how it works inside, one piece at a time. some of it gets pretty deep. but all of it started with one simple question: what actually happens to the code i write?
+
+(those 35 days were the first stretch, and the first version of this post stopped there. the project didn't. after it, i measured aether properly against gc and spent three more phases making it faster. that part is near the end, and a few places in the middle now say what changed.)
 
 ## so, what is aether?
 
@@ -75,7 +78,7 @@ this is the whole path from a `.go` file to an executable:
 <div class="node"><b>subset gate</b><span>default-deny: is every construct supported?</span></div>
 <div class="node"><b>lowering</b><span>typed syntax tree to aether's ir</span></div>
 <div class="node"><b>verifier</b><span>checks every ir invariant</span></div>
-<div class="node"><b>ssa + optimizer</b><span>promotion, constant folding, dead code</span></div>
+<div class="node"><b>ssa + optimizer</b><span>promotion, folding, dead code, and since phase 16 inlining, scalar replacement, nil checks</span></div>
 <div class="node"><b>amd64 backend</b><span>registers, instructions, frames, calls</span></div>
 <div class="node node--accent"><b>as + ld</b><span>assembly to a static elf executable</span></div>
 </div>
@@ -158,7 +161,7 @@ cplx.go:6:15: unsupported: complex arithmetic is not supported in subset S1 [com
 
 (the "subset S1" in the message is left over from the first milestone. the docs say to read it as "the supported subset".)
 
-the exit codes are part of the contract, because tests depend on them: `1` for invalid go, `3` for valid go outside the subset, `4` for a compiler bug, `5` when `as` or `ld` is missing or fails. the difference between `3` and `4` is the whole point. "i don't support this yet" is an honest answer. "i crashed" is a bug.
+the exit codes are part of the contract, because tests depend on them: `1` for invalid go, `3` for valid go outside the subset, `4` for a compiler bug, `5` when `as` or `ld` is missing or fails. the difference between `3` and `4` is the whole point. "i don't support this" is an honest answer. "i crashed" is a bug.
 
 the contract the gate gives the rest of the compiler is: **if the gate accepts a program, lowering can handle every construct in it.** that one rule is why the later stages can be strict.
 
@@ -319,7 +322,7 @@ i did ssa as an experiment first, before committing to it. on the 239-program te
 
 ### the optimizer is small on purpose
 
-there are exactly two passes: constant folding and dead code elimination.
+for most of aether's life there were exactly two passes: constant folding and dead code elimination. (phase 16 added three more, near the end of this post.)
 
 here's folding on a function that is all constants after promotion:
 
@@ -364,7 +367,7 @@ b1:
 
 `6 * 7` became `42`, the branch on a constant became a jump, and the block that can never run was deleted.
 
-the reason there are only two passes is the rules every pass has to follow. no pass may change output, exit status, or the order of panics. no pass may assume signed overflow can't happen. and **every call is assumed to read and write all memory**, so no memory access ever moves across a call. that last rule is also what keeps goroutines correct later, because every channel operation is a call.
+the reason there were only two passes for so long is the rules every pass has to follow. no pass may change output, exit status, or the order of panics. no pass may assume signed overflow can't happen. and **every call is assumed to read and write all memory**, so no memory access ever moves across a call. that last rule is also what keeps goroutines correct later, because every channel operation is a call.
 
 every pass adds miscompilation risk, so the benchmarking rules say an optimization only gets added when a measurement shows the cost it targets, and the same measurement shows it helped afterwards.
 
@@ -381,7 +384,7 @@ x86-64 has 16 general-purpose registers, which sounds like a lot until you start
 var allocRegs = [...]string{"%rbx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15"}
 ```
 
-the allocator works directly on the ssa ir, with no separate machine-level ir. it computes liveness (which values are still needed at each point), and wherever more than 11 values would be live at once, it keeps the value with the fewest uses in its stack cell until the pressure fits. that's called spill-everywhere, and it's the simplest spilling strategy there is. then it colors the rest greedily, walking the dominator tree in order. in ssa, a value live at a point is live at every later definition that dominates it, so there's always a free register wherever no more than 11 values are live.
+the allocator works directly on the ssa ir, with no separate machine-level ir. it computes liveness (which values are still needed at each point), and wherever more than 11 values would be live at once, it keeps the value with the fewest uses in its stack cell until the pressure fits. that's called spill-everywhere, and it's the simplest spilling strategy there is. (phase 15 changed "fewest uses" to uses weighted by how deep in loops they are.) then it colors the rest greedily, walking the dominator tree in order. in ssa, a value live at a point is live at every later definition that dominates it, so there's always a free register wherever no more than 11 values are live.
 
 and then there's the rule that shaped a lot of the rest of the compiler:
 
@@ -400,6 +403,8 @@ func clobbers(in *ir.Instr) bool {
 **no value lives in a register across a call.** anything still needed after a call stays in a stack cell.
 
 it's a real cost. a callee-saved register convention would be faster. but it's what makes the garbage collector possible without stack maps, which i'll get to. at any allocation, every live pointer is in memory where the collector can find it.
+
+that rule survived to the end of the project. phase 15 found a way around most of its cost without breaking it, which is further down.
 
 <div class="callout callout--note">
 <span class="callout-title">the allocator doesn't trust itself</span>
@@ -490,7 +495,7 @@ instruction selection adds two things on top of that. **immediates**: a constant
 
 there are also details you only find out about by getting them wrong. x86's `idivq` faults on `MinInt / -1`, but in go that's just `MinInt`, so signed division by `-1` avoids `idivq`. and x86 masks shift counts to 6 bits, while in go shifting a 64-bit value by 64 or more gives 0 (or the sign fill for `>>`), so oversized shift counts are handled with `cmov`.
 
-one result here i still can't explain. instruction selection cut dynamic instructions by 21 to 73% on all nine workloads, and cpu time fell 11 to 36% on six of them. but `b08_ackermann` got **20% slower**, despite running 36% fewer instructions. it's sensitive to block alignment, but alignment doesn't remove the difference, and without hardware performance counters in my environment i couldn't find the cause. it's recorded as unresolved, not explained away.
+one result here i still can't explain. instruction selection cut dynamic instructions by 21 to 73% on all nine workloads, and cpu time fell 11 to 36% on six of them. but `b08_ackermann` got **20% slower**, despite running 36% fewer instructions. it's sensitive to block alignment, but alignment doesn't remove the difference, and without hardware performance counters in my environment i couldn't find the cause. it's recorded as unresolved, not explained away. (by the end of phase 5 the slowdown wasn't visible anymore, but that's not the same as knowing why it happened. the cause was never established.)
 
 ### the stack check
 
@@ -520,7 +525,7 @@ values that are never live at the same time share a cell, colored the same way t
 
 there are two calling conventions. **abi-s0**, used by `-O0`, passes every argument and result on the stack: the callee reads argument `i` at `16+8i(%rbp)`. you can see it in the `-O0` build, where `n` is read from `16(%rbp)` and the result is written to `24(%rbp)`.
 
-**abi-r1**, the default, puts the first six arguments in `%rdi`, `%rsi`, `%r8`, `%r9`, `%r10` and `%r11`, and a single result in `%rax`. those aren't the registers the system v abi uses, and that's on purpose. `%rax` can't be an argument because the stack check needs it free at entry, and `%rcx` and `%rdx` are reserved scratch. this is `main` calling `sum(10)`:
+**abi-r1**, the default, puts the first six arguments in `%rdi`, `%rsi`, `%r8`, `%r9`, `%r10` and `%r11`, and a single result in `%rax`. those aren't the registers the system v abi uses, and that's on purpose. `%rax` can't be an argument because the stack check needs it free at entry, and `%rcx` and `%rdx` are reserved scratch. this is `main` calling `sum(10)`, as the default build emitted it when this post was first written (since phase 16 the call isn't there anymore, which i'll get to):
 
 ```text
 	# v1 = call sum, v0 @12:10
@@ -698,7 +703,7 @@ with three workers and five jobs, it prints `sum of squares: 55`, same as gc.
 
 with one thread and switches only at known points, a goroutine running a tight loop would never let anything else run. so there's cooperative preemption.
 
-`preempt.s` installs a `SIGURG` handler and a timer on the process's cpu-time clock that fires every 10 ms. the handler doesn't switch anything itself. it only records that a preemption was requested, and the compiled code checks for that request at the head of every loop iteration. this is the `worker` function above, from the real build:
+`preempt.s` installs a `SIGURG` handler and a timer on the process's cpu-time clock that fires every 10 ms. the handler doesn't switch anything itself. it only records that a preemption was requested, and the compiled code checks for that request at the head of every loop iteration. this is the `worker` function above, from the real build at the time this post was first written:
 
 ```text
 main.worker:
@@ -728,14 +733,14 @@ there's a lot in that small piece:
 
 - the loop head `b1` starts with `cmpb $0, aether.preemptreq(%rip)`. that's the whole cost of preemption per iteration: one load, compare and branch.
 - the prologue checks against `aether.stackguard` instead of `aether.stacklimit`. recursion without loops needs preempting too, and the prologue already loads a word and compares it. so when preemption is requested, the signal handler poisons the guard (it sets it to bit 63 alone), and the next function entry "fails" its stack check and goes to a stub that checks whether it's a real overflow or a preemption request. preemption at every function entry, for free.
-- `jobs` and `results` arrive in `%rsi` and `%r8` (arguments 1 and 2 under abi-r1) and get stored to cells straight away, because they're needed after the calls in the loop.
+- `jobs` and `results` arrive in `%rsi` and `%r8` (arguments 1 and 2 under abi-r1) and get stored to cells straight away, because they're needed after the calls in the loop. (since phase 15 those two stores are `copy` instructions in the ir, so the call reads `v20` instead of `v1`. the machine code is the same.)
 - `<-jobs` is `call main..chanrecv`, an ir function lowering generated. names starting with a `.` can't clash with any go identifier.
 
 why not preempt at any instruction like gc does? that needs to know the state of the frame at every instruction, and aether doesn't record that. why not a counter at every back edge? that adds a store-to-load dependency on every iteration. the flag check is cheap and doesn't need either. programs without goroutines have their preemption points removed completely.
 
 ## what go it actually compiles
 
-most of the language, at this point:
+most of the language:
 
 - every basic type, with complex numbers as values but **without arithmetic**
 - arrays, structs, pointers, slices, strings, maps
@@ -765,7 +770,7 @@ that build takes about a second on my machine. aether compiles `fmt` and everyth
 
 for a compiler, the worst outcome isn't a crash or a rejection. it's a program that compiles fine and then quietly does the wrong thing. so the first rule of the test suite is: never silently miscompile. an explicit `unsupported` is always acceptable. a wrong answer never is.
 
-the full suite takes about 37 minutes.<sup><a href="#footnote-1" id="footnote-ref-1">1</a></sup> here's what's in it.
+the full suite took about 37 minutes when this post was first written, and 44 by the end of phase 16.<sup><a href="#footnote-1" id="footnote-ref-1">1</a></sup> here's what's in it.
 
 ### the corpus
 
@@ -824,7 +829,7 @@ there are three fuzz targets. `FuzzCheck` throws arbitrary input at the frontend
 
 fuzzing taught me a few things about the fuzzer itself. go's fuzz worker panics if one call takes over 10 seconds. each `FuzzGenerated` input takes about 2 seconds alone, and each worker keeps about 3 cpus busy, so running one worker per cpu made workers die on inputs that passed fine on replay. that's why the fuzz script uses 3/8 of the cpus by default. also, never pipe fuzz output through `tail`. a failure message got lost that way once, and there's no way to know now what it was.
 
-the last runs were `FuzzCheck` for 60 s, `FuzzGenerated` for 35 minutes and `FuzzGC` for 10 minutes, 6 workers each, and all passed. a short `FuzzGenerated` run never even gets past baseline coverage, which is why it needs so long.
+the last runs before this post first went up were `FuzzCheck` for 60 s, `FuzzGenerated` for 35 minutes and `FuzzGC` for 10 minutes, 6 workers each, and all passed. a short `FuzzGenerated` run never even gets past baseline coverage, which is why it needs so long. (by the end, "so long" was 50 minutes, and the fuzzer had taught me one more thing about itself. that's in "testing the last three phases", further down.)
 
 ### practical evaluations
 
@@ -836,45 +841,276 @@ but those fixes were aimed at exactly the programs they were measured on. so the
 
 that report pretty much became the to-do list. the later work added `flag`, the reflection the encoders need, range over functions, loop variables, `net`, `net/http` and more. the final run of the frozen set, on 2026-11-28, built all ten in both modes and passed **250 of 250** comparisons. that's a real result, but it's not the same as a blind one anymore, since the features were added after seeing those programs fail.
 
+it was also the last run. neither evaluation was run again after phase 12, so nothing in them says how the later, optimized compiler does on those programs.
+
 <p id="footnote-1"><small><sup>1</sup> which is a long time to wait for a list of tests to say ok. some people are surprisingly patient with things they never had to understand. <a href="#footnote-ref-1">↩</a></small></p>
 
 ## the terminal ui
 
-the last thing i built was `aether tui`. it's a terminal ui over `check` and `build`: a file explorer, a source view with go syntax highlighting, the build flags, each step of a build as it runs (read sources, check, optimize and emit, assemble, link, write executable), and diagnostics linked to their source lines.
+the last feature i built was `aether tui`. everything after it was about making the existing compiler faster. it's a terminal ui over `check` and `build`: a file explorer, a source view with go syntax highlighting, the build flags, each step of a build as it runs (read sources, check, optimize and emit, assemble, link, write executable), and diagnostics linked to their source lines.
 
 the rule for it was that it can't be a second compiler. `internal/tui` imports nothing from aether except the diagnostics package, and it compiles through a runner that calls the same functions as `check` and `build`, in process. so the diagnostics and exit codes are exactly the cli's, and a test checks that.
 
-it uses only the standard library. no tui framework, no `golang.org/x/term`. raw mode, the alternate screen, mouse reporting (sgr and x10), `SIGWINCH` redraws and 256 or 24-bit color are all done directly, with the terminal ioctls limited to one file. only rows that changed get rewritten, inside a synchronized update, so it doesn't flicker. it restores the terminal on every exit, including a panic and `SIGTERM`, `SIGHUP` or `SIGINT`.
+it uses only the standard library. no tui framework, no `golang.org/x/term`. raw mode, the alternate screen, mouse reporting (sgr and x10), `SIGWINCH` redraws and 256 or 24-bit color are all done directly, with the terminal ioctls limited to one file. only rows that changed get rewritten, inside a synchronized update, so it doesn't flicker. it restores the terminal when it quits, when its event loop panics, and on `SIGTERM`, `SIGHUP` or `SIGINT`, which it turns into an ordinary quit.
 
-it has limits too. it doesn't run the built program, because the only package allowed to start processes is `internal/toolchain`. it can't edit files or cancel a build. a panic in a goroutine other than the event loop ends the process without restoring the terminal. and the rendering is tested on a cell grid, but the terminal layer itself (raw mode, signals) has no automated test.
+it stays a view over the compiler, on purpose. it doesn't run the built program, because the only package allowed to start processes is `internal/toolchain`, and it doesn't edit files. the rendering is tested on a cell grid.
 
-## what it can't do
+## what came next
 
-some of this is a deliberate simplification, and some of it just isn't built:
+when this post first went up, it ended by saying that all the phases i'd planned were done, and that there was no next phase on the roadmap.
 
-- **no complex arithmetic**, no `runtime.SetFinalizer`, no `runtime.Caller` or stack traces, no `reflect.Value.Call` or `MakeFunc`, no packages outside the main module, and no cgo.
-- **one os thread** for all goroutines, preempted only at loop iterations and function entries.
-- **the collector is conservative and non-moving**, so memory use differs from gc's.
-- **panics print no goroutine traceback.**
-- **map iteration is insertion order**, not randomized. `append` grows capacity by its own rule. the main stack is 256 mib and goroutine stacks are 64 mib, so deep recursion overflows at a different depth than under gc.
-- **no escape analysis** (every address-taken variable is on the heap), **no scalar replacement** (arrays and structs always live in memory), and **no debug information**.
-- **linux x86-64 only.**
+that was true for about two days.
 
-and it's slower than gc. in the first practical evaluation, aether's optimized binaries took 1.3 to 2.8 times as long as gc's on most workloads, and an n-body float simulation took about 25 times as long, which points at floating point or field access through pointers. those were single runs from an evaluation at an earlier commit, not a proper benchmark, and the n-body case wasn't profiled.
+the only numbers i had for speed came from the first practical evaluation. aether's optimized binaries took 1.3 to 2.8 times as long as gc's on most of its programs, and an n-body float simulation took about 25 times as long, which pointed at floating point or field access through pointers. but those were single runs from an evaluation at an earlier commit, not a proper benchmark, and the n-body case was never profiled.
 
-## what comes next
+so the next phase started with the question those runs had only half answered: how much slower than gc is aether, really, where does the time go, and which of it is worth fixing?
 
-honestly, all the phases i planned are done. there's no next phase on the roadmap right now.
+## aether against gc, measured properly
 
-but the places i'd look at if i keep going are pretty clear from what's above. escape analysis, so not every address-taken variable goes to the heap. stack maps, which are what a precise or moving collector would need. real os threads, which would mean rethinking a lot of things that currently rely on one goroutine running at a time. and the two performance results i couldn't explain: `b08_ackermann` getting slower with fewer instructions, and n-body being 25 times slower.
+on 2026-12-01 i built a real comparison. 27 small workloads, checked into the repository, each one a single go file that both compilers build unchanged: integer math, floats, loops, branches, calls, recursion, slices, structs, pointers, strings, maps, allocation, goroutines and start-up. 25 of them run at three sizes about 10× apart, the largest chosen so gc takes 0.2 to 1 second, and the size is a package variable, so neither compiler can fold the work away. the other two measure start-up alone: an empty program, and one that does a single `fmt.Println`.
 
-none of that is started. it's just where the interesting problems are.
+correctness came first here too. every run of every executable, from either compiler, had to reproduce gc's recorded output exactly, or the whole step failed. that was 3,450 pinned timed runs and 900 unpinned ones, and every one of them matched.
+
+the compiler i measured was `4ef67d0`, the end of phase 13. that's the same compiler this post originally described, so everything in this section is the **historical baseline**, not where aether ended up. gc was go1.26.1 with `GOAMD64=v1`, so neither compiler uses fma and both round every float operation the same way. it was the same machine as everything else, a ryzen 7 7435hs under wsl2, and wsl2 exposes no hardware performance counters. so times are wall clock plus the kernel's cpu accounting, and instruction counts come from aether's own profiler. ratios are always aether / gc. above 1, aether is slower.
+
+the like-for-like comparison is pinned to one cpu, since aether runs every goroutine on one thread anyway. a result only counts as faster or slower if its whole 95% interval is more than 2% away from a tie. otherwise it's inconclusive. at the largest size:
+
+- **the 25 sized workloads: 5 faster, 2 inconclusive, 18 slower.** the two start-up programs were both faster for aether (more on that below), so across all 27 it's 7, 2 and 18.
+- integer and branch code with no calls in the loop (`g01_intarith`, `g05_branch`) was a tie.
+- floats were 3.1 to 4.0 times slower. `g02_mandel` was the worst of them, at 3.99.
+- interface dispatch (`g07_dispatch`) was 3.15.
+- `g10_structs`, struct values passed through calls, was **10.76 times** slower. the worst result by far.
+- `c01_spawn`, which creates goroutines, was 3.75 times slower, and 904 ms of its 1,222 were spent in the kernel.
+- channel handoffs were faster: `c02_pingpong` 0.60, `c04_select` 0.72. aether's scheduler is generated code on one thread, with no locks or atomics, and a blocked goroutine hands over directly. `m02_churn`, lots of short-lived objects, was 0.58, and why it won is not established.
+
+the geometric mean over the 15 single-threaded workloads was 2.13, ranging from 0.98 to 10.76. i'm writing that down because it's in the report, but it's a summary, not a speed. 27 small workloads on one machine aren't a sample of real programs.
+
+unpinned, gc gets all 16 threads and wins whatever parallelizes: 4.99× on `c06_parallel`, 8.81× on `c05_sieve`. and it loses where goroutines only hand work to each other. on `c07_contend`, 16 goroutines using a channel as a lock, aether took 0.21 of gc's time, because gc pays for cross-thread wake-ups that one thread never needs.
+
+outside of run time, the picture looked very different:
+
+<div class="facts">
+<div class="fact"><b>0.23 ms</b><span>start-up of an empty program, against gc's 0.99 ms</span></div>
+<div class="fact"><b>27–32 KB</b><span>executables without imports, against gc's 1.82–1.84 MB</span></div>
+<div class="fact"><b>23–30 ms</b><span><code>aether build</code> without imports, against <code>go build</code>'s 135–144 ms</span></div>
+<div class="fact"><b>5.36×</b><span>slower to build a program that imports <code>fmt</code>: 994 ms against 185 ms</span></div>
+</div>
+
+none of the first three is a fair fight, and the report says so. gc's executables carry its whole runtime: scheduler threads, a concurrent collector, debug info. aether's runtime is about 3,300 lines of assembly. most of an `aether build` is gnu `as` (54 to 67% of it), reassembling the eight runtime files every time. and the `fmt` number is the cost i mentioned earlier, compiling the standard library from source on every build, where gc reads cached export data.
+
+one result from the compile-time runs i really didn't expect. gc has a pathology on very long straight-line functions. on a generated function of 1,024 chained assignments, gc's back end took 52.7 seconds, and go's own pass timing put nearly all of it in one generic ssa pass, `opt`. aether optimized the same function in 17 ms. at 4,096 statements gc ran past 300 seconds and the harness killed it. the caveat is that aether's promotion limits kick in on the biggest of those, so part of aether's speed there is just skipping optimization. i didn't try to fix gc's side of that, obviously.
+
+then the part that actually mattered: why. from the instruction counts, kernel time, page faults and the assembly aether emits for the hot loops, the report named eight bottlenecks:
+
+- **values don't survive calls in registers.** reads and writes of frame cells were 16 to 36% of executed instructions on call-heavy and loop-heavy workloads.
+- **no inlining.** the prologue alone was 40% of executed instructions in `g08_recursion`.
+- **structs go through memory.** they're copied into stack temporaries and passed by address. together with the two above, that's what made `g10` 10.76 times slower.
+- **floats live in general registers.** every float operation was a `movq` into an xmm register, the operation, and a `movq` back. `fmul` alone was 40% of `g02_mandel`'s instructions.
+- **comparisons, branches and loop shape.** `branch` plus `jump` were 20 to 69% of executed instructions.
+- **redundant checks.** the same pointer nil-checked at every field access, bounds checks the loop condition already proves, and `i%3` as a real division.
+- **the runtime gives memory back to the kernel too eagerly.** that's `c01`'s 904 ms in the kernel.
+- **the conservative collector scans everything.** that one is a hypothesis, because aether's runtime reports no collection statistics to test it with.
+
+it ended with a ten-item optimization roadmap, ordered by expected effect per unit of risk. phases 14, 15 and 16 worked through part of it.
+
+## phase 14: giving memory back less eagerly
+
+the cheapest fix came first. every time a goroutine ended, `goexit` called `madvise(MADV_DONTNEED)` on its whole 64 mib stack slot to give the memory back. one of those costs about 0.89 µs on this machine, and `c01_spawn` makes a million goroutines, almost none of which ever touch more than the top page of their slot. so it was releasing almost nothing, very expensively.
+
+**a1** stops that. a freed slot keeps its pages and goes on the free list. after each collection, `aether.gorelease` releases only the free slots that no goroutine took during the whole cycle. it's safe because nothing ever reads a free slot, and no stack cell is read before it's written, so old contents can only reach the conservative collector through live frames. the worst case is keeping something alive a bit longer, never freeing something live.
+
+one run of `c01` went from 100,012 `madvise` calls to 12. at a million goroutines it went from 1,199.8 ms to 285.5 ms, and its kernel time from 910 ms to 60. against gc, pinned, that's **3.75 → 0.89**. nothing else moved. (that's the phase 14 compiler against gc, like every gc ratio in this section, not the final one.)
+
+the heap had the same problem. every sweep released every empty page, and the next cycle's allocations faulted them straight back in. on this machine, releasing and refaulting an 8 kib page cost 4.0 µs. zeroing one that's still resident cost 73 ns.
+
+**b1** keeps the lowest free pages, up to the next cycle's budget (the most the next cycle can allocate before it collects), zeroes them in place, and releases only the rest. the budget isn't a new constant, it's the pacing number the collector already had. the risky part was an invariant: the allocator relies on a free page being all zeros. so under `AETHER_GCSTRESS=1` the budget gets tiny, every page the sweep frees is first filled with `0xdeadbeefdeadbeef`, and every kept page is checked to be zero again, or the program dies with `fatal error: aether: bad free page`. there's a control test that breaks this on purpose, and the check has to catch it.
+
+page faults on `m01_bintrees` went from 229,918 to 9,492 (gc: 6,973), and on `g12_strings` from 165,544 to 4,204. against gc, pinned, in that phase 14 run: `c01_spawn` 0.71, `m02_churn` 0.39, `c02_pingpong` 0.40, `c04_select` 0.53. still slower: `m01_bintrees` 1.43 at its largest size, `g12_strings` 1.57, `m03_liveheap` 3.0 to 4.4, and every compute workload, which b1 doesn't touch.
+
+and one row got worse. `g13_maps` at its largest size peaked at 148,352 kib instead of 131,868, 12.5% more, in all five runs. the plan had said no more than 10%, so i traced it with a scratch build of the runtime that dumped the page table and page residency around every collection. the answer: a growing map's index arrays double, and every new one (503, 988, 1,898 pages...) was bigger than the largest free run b1 had kept (108, 205, 398...). so every new array extended the heap, and not one kept page was ever reused. they just sat there, resident.
+
+i tried two fixes. one shrank the budget by however much the heap grew, which barely changed `g13` and added 1,000 to 7,000 page faults to every churn workload, so it was rejected. the other, **x**, releases every kept page when the heap has to grow, once per cycle. `g13` went back to exactly 131,868 kib, and no other row changed.
+
+## phase 15: registers between calls
+
+the biggest cost on the list was the rule this post kept coming back to: no value lives in a register across a call. the obvious fix is callee-saved registers, and it was considered. but it would change abi-r1, the goroutine switch, and the collector's roots, since the collector would then have to find pointers in saved registers in every frame. the rule is what made the collector possible in the first place.
+
+so phase 15 kept the rule and split values instead. there's a new ir operation, `vN = copy vM`, that only the backend creates. before allocation, every value that's live across a call gets a cell copy right after its definition, and uses that no register version reaches get a reload just before them. only the cells are live across calls, so the rule still holds exactly. the allocator, the abis, the collector's roots and every checker stayed unchanged, and they all check the split code. and because `copy` is ir, the interpreter runs split code too.
+
+that's what the two stores at the start of the `worker` function from the preemption section are now:
+
+```text
+	# v20 = copy v1 @5:21
+	movq	%rsi, -8(%rbp)
+	# v21 = copy v2 @5:38
+	movq	%r8, -16(%rbp)
+```
+
+the same machine code as before, but now the allocator knows `v1` itself can stay in a register wherever no call is in the way. the effect shows best in a loop without calls inside a function with calls: qsort's partition loop in `g14_sort` had 138 frame operands in its function, and 12 after the split.
+
+step two was about where the copies go. a cell store gets placed at the shallowest loop depth on the path to where it's needed, a reload used only once is dropped and the use reads the cell directly, and the allocator stopped spilling "the value with the fewest uses". it now weights each use by 8 for every loop around it. the split also exposed φ copy cycles on loop back edges (`b02_primes` was one), which needed two more fixes in coalescing and cell sharing.
+
+step three was floats. `float64` values now get `%xmm2` to `%xmm15`, as a second register class with its own pressure and spilling. `%xmm0` and `%xmm1` stay scratch. here's a small loop, built with the compiler from the start of this post and then with the final one:
+
+```go
+func grow(x float64, n int) float64 {
+	for i := 0; i < n; i++ {
+		x = x*1.5 + 0.25
+	}
+	return x
+}
+```
+
+the loop body before:
+
+```text
+	movabsq	$4609434218613702656, %r8
+	movq	%rdi, %xmm0
+	movq	%r8, %xmm1
+	mulsd	%xmm1, %xmm0
+	movq	%xmm0, %rdi
+	movabsq	$4598175219545276416, %r8
+	movq	%rdi, %xmm0
+	movq	%r8, %xmm1
+	addsd	%xmm1, %xmm0
+	movq	%xmm0, %rdi
+```
+
+and after:
+
+```text
+	movabsq	$4609434218613702656, %rax
+	movq	%rax, %xmm3
+	mulsd	%xmm3, %xmm2
+	movabsq	$4598175219545276416, %rax
+	movq	%rax, %xmm3
+	addsd	%xmm3, %xmm2
+```
+
+`x` lives in `%xmm2` for the whole loop now. the constants are still rebuilt through `%rax` on every iteration. the benchmark had pointed that out too, and phase 15 left it as it was.
+
+`float32` stays in general registers. the single-precision instructions keep bits 32 to 127 of an xmm register, so a `float32` there would lose its canonical form without a fix-up after every write, for a type go's numeric code rarely uses.
+
+and one runtime change came with it. preemption isn't a call, so a float stays in its xmm register across a preemption point, and the scheduler that runs during preemption runs float code too. so `aether.preempt` now saves and restores `%xmm2` to `%xmm15`. without that, a test program, `preempt_float.go`, printed wrong results on every single run.
+
+against the end of phase 14, executed instructions fell 41.8% on `g02_mandel`, 21.2% on `g15_matmul` and 15.5% on `g03_spectral`. those are instruction counts. phase 15's records don't include run times, so i can't tell you how much faster it got in milliseconds.
+
+## phase 16: inlining, structs and nil checks
+
+### inlining
+
+`opt.Inline` runs after promotion, folding and dead code elimination, and visits functions callees first, so a callee is inlined in the form it will actually be emitted, with its own calls already inlined. a call is inlined if the callee isn't recursive, costs at most 60 instructions at a call inside a loop or 20 elsewhere, and keeps the caller within 1,200 values. indirect calls aren't inlined, and `-O0` doesn't inline at all.
+
+remember `main` calling `sum(10)`? this is the same `main` from the final build:
+
+```text
+.L1.b0:
+	# v0 = const 10 @12:14
+	# v2 = const 0 @12:10
+	# v3 = const 0 @12:10
+	# jump b1 @12:10
+	xorl	%ebx, %ebx
+	xorl	%esi, %esi
+.L1.b1:
+	# v4 = phi i64, b0.0: v2, b4.0: v7 @12:10
+	# v5 = phi i64, b0.0: v3, b4.0: v9 @12:10
+	# v6 = lt v5, v0 @12:10
+	# branch v6, b2, b3 @12:10
+	cmpq	$10, %rsi
+	jge	.L1.b3
+.L1.b2:
+	# v7 = add v4, v5 @12:10
+	addq	%rsi, %rbx
+	# jump b4 @12:10
+	jmp	.L1.b4
+.L1.b3:
+	# v10 = copy v4 @12:10
+	movq	%rbx, -8(%rbp)
+	# println v10 @12:2
+	movq	-8(%rbp), %rdi
+	call	aether.printint
+	call	aether.printnl
+	# ret @13:1
+	movq	%rbp, %rsp
+	popq	%rbp
+	ret
+.L1.b4:
+	# v8 = const 1 @12:10
+	# v9 = add v5, v8 @12:10
+	addq	$1, %rsi
+	# jump b1 @12:10
+	jmp	.L1.b1
+```
+
+no `call main.sum`. the loop is in `main` itself, every inlined instruction carries the call's position, `@12:10`, and `n` is gone: after inlining it's just the constant `10`, which ends up as an immediate in the `cmpq`. the `v10 = copy v4` before `println` is phase 15's split, putting the total in a cell for `println` to read. `main.sum` is still emitted on its own. nothing calls it.
+
+recursion is never inlined, so every level of a recursion keeps its stack check and its preemption at entry. that's also why `g08_recursion` didn't change at all.
+
+the budget was measured, not picked. above 60, nothing ran fewer instructions. 60 at every call made the `fmt` program's `.text` 42% larger, and 60 in loops with 20 elsewhere made it 28% larger, with the same instruction counts within 5%.
+
+against the end of phase 15, pinned: `g03_spectral` took 0.56 of its time, `g06_calls` 0.61, `g07_dispatch` 0.76, `g10_structs` 0.91, and `c01`, `c02`, `c04` and `c05` 0.76 to 0.87. the cost was code size and build time. the `fmt` program's `.text` grew 28% and its build went from 1.08 to 1.25 s. aether's `net/http` test program went from 22.5 to 27.6 s.
+
+### scalar replacement
+
+after inlining, a lot of struct temporaries were sitting in the frame for no reason. `ir.Scalarize` turns a local memory object into one ssa value per field, but only when every use of its address is a load or store at a constant offset. if the address reaches a call, a copy, a φ or anything else, the object stays in memory. it reuses ssa promotion's renaming, and if promotion can't prove a store reaches every load, it restores that object and changes nothing about it.
+
+that one was for `g10_structs`. its instructions fell 48%, and its time at the largest size went from 2,121 ms to 645 ms, which took it from 6.8 times gc's time to 2.1. across the test suite and the workloads, 3,467 objects were replaced and 815 kept, mostly because they were passed to calls that weren't inlined (508) or indexed at variable offsets (196).
+
+it also left an open question. `g05_branch` got 1.04× slower at every size and at every one of eight code offsets, with 14% fewer instructions, the same branches, and its six counters moved from the frame into registers with no copies or spills. the loop is denser now, which might be it. i didn't verify that, so it's recorded as unresolved, like `b08` was.
+
+### nil checks
+
+the last pass removes nil checks that can't fail. a comparison of a pointer with nil becomes a constant only when the pointer is proved not nil: because it came from an allocation, the address of something, a string or a function, or from a pointer already proved, or because a comparison of the exact same ssa value already dominates it. nothing is inferred from loads, calls, parameters or globals. and no check that could fail is removed, so every nil dereference still panics exactly where and when it did.
+
+`g10_structs`'s `main` had 13 nil checks, and all 13 went away. to know that was everything, i measured an unsound version that removes every check: same count. its time at the largest size went from 646 to 568 ms, about **1.81 times** gc's. that's the last direct comparison with gc in the records, on the final compiler. `g11_pointers` ran 37% fewer instructions. and the `fmt` program's `.text` got 12% smaller, which gave back some of what inlining took.
+
+over all of phase 16, against the end of phase 15: executed instructions fell by up to 67% (`g10`), and `.text` grew 8.6% over the comparison workloads (11.8% for the `fmt` program).
+
+## where it ended up against gc
+
+i have to be careful here, because the numbers come from different places.
+
+the full 27-workload comparison was run on the phase 13 compiler, and again during phase 14 to measure a1, b1 and x. it was **never run on the final compiler**, after phases 15 and 16 changed the code generation. so there's no final scoreboard, no final "5 faster, 18 slower", and no final geometric mean, and i'm not going to make one up by multiplying ratios from different sessions.
+
+what was actually measured against gc after the changes:
+
+- **phase 14, before phases 15 and 16**, pinned: `c01_spawn` 0.71, `m02_churn` 0.39, `c02_pingpong` 0.40, `c04_select` 0.53, but still `m01_bintrees` 1.43, `g12_strings` 1.57 and `m03_liveheap` 3.0 to 4.4.
+- **the end of phase 16**: `g10_structs`, the worst workload at 10.76 in the baseline, ended at about **1.81**. it's the only workload with a direct gc comparison on the final compiler.
+- **everything else** from phases 15 and 16 was measured against the step before it, not against gc: the instruction counts and timings above.
+
+so aether's code is still generally slower than gc's. the repository's own benchmarking doc says so, and nothing measured since says otherwise. what changed is that the gaps that were caused by specific, nameable things got smaller where those things got fixed.
+
+and it cost something. the inlining that made `g06_calls` take 0.61 of its time also made big programs bigger and slower to build. `.text` grew 8.6% over phase 16, the `fmt` program's build went from 1.08 to 1.25 s with inlining (scalar replacement and nil checks moved it a few percent either way), and aether's `net/http` test program takes around 27 s to build. those costs were measured when each pass went in, and they're recorded next to its speedups.
+
+## testing the last three phases
+
+every one of these passes can miscompile silently, so each came with its own tests, and each also got a whole-suite test: every program of the test suite and the benchmark workloads goes through the new pass, has to verify, and has to give the same output on the interpreter as without it (`TestSplitSuite`, `TestInlineSuite`, `TestScalarizeSuite`, `TestNilChecksSuite`). `FuzzGenerated` was extended too, so nearly every fuzzed program now goes through inlining, scalarization and nil checks, with the interpreter run before and after each, and native builds including the default one.
+
+one thing i found late is the same lesson as the negative controls. inlining removed most of the calls in the abi-r1 tests, the tests that exist to check the calling convention. they all kept passing, and they were checking a lot less. the fix emits those tests with inlining turned off, checks that the calls are actually there, and checks the default build separately.
+
+the fuzzer taught me one more thing about itself, too. three 6-worker `FuzzGenerated` runs during phase 16 died during baseline coverage, 42 to 56 minutes in, with `fuzzing process hung or terminated unexpectedly`. it was the same 10 second limit as before, but this time the workers were slowing down the longer they ran. the cause was go's heap profiler: every sampled allocation's call stack gets a bucket that's never freed, every collection walks all of them, each fuzzed program reaches new stacks, and one input collects about 340 times. in one process, cpu per input grew from 1.8 s to 4.2 s over 240 inputs. with heap profiling off, it stayed at 1.5 s. so fuzz workers now turn it off, and no check changed.
+
+the final validation, at the end of phase 16:
+
+- the full suite in 44 minutes, `go vet` and gofmt, all passing.
+- `FuzzCheck` for 60 s, `FuzzGC` for 10 minutes, and `FuzzGenerated` for 50, 6 workers each, all passing. the first 25 minutes of `FuzzGenerated` went to replaying its cached corpus for baseline coverage. after that it ran 2,937 mutated inputs. 71 of those reached new coverage and were added to the cached corpus. the rest ran, passed, and weren't kept.
+- go's own `// run` tests: still 798 of 1,005 passing, 207 rejected as unsupported, and **none miscompiled**.
+
+## stopping at phase 16
+
+phase 16 was the last one. after it, i decided to stop active development. there's no phase 17.
+
+aether was always meant to be a compiler for a defined subset of go, built so i could understand every stage of one from the inside, not a replacement for gc. by the end of phase 16 it had reached that point. the compiler is built and tested, its output is checked against gc, and the last three phases measured it and made it faster where the measurements pointed. from here on, the only work in scope is the ordinary kind: fixing a bug in something it already supports, keeping the build and tests working, and correcting the docs.
+
+three results stay written down as unresolved, because i'd rather leave a question open than close it with a guess: what caused `b08_ackermann`'s slowdown, why `g05_branch` got 4% slower after scalar replacement, and whether the very first fuzz incident, the failure whose message got lost to `tail`, was the same coordinator race found later.
 
 ## what building it taught me
 
 before aether, a compiler was mostly a diagram in my head. source goes in, machine code comes out, and somewhere in the middle there's "optimization". it belonged to someone else's world, and i'd been using it for years without ever having to understand it.
 
 what i actually learned is that almost every stage is about agreeing on a contract with the next one. the gate promises lowering that every construct is handleable. lowering promises an ir the verifier accepts. the allocator promises the collector that no pointer hides in a register across a call. the prologue promises the runtime that the frame fits. and most of the work was writing those promises down and then building something that checks them, because a compiler that's wrong is worse than one that says no.
+
+the last three phases added one more kind of promise, to myself this time: a change only stays if a measurement says it helped, and a number i can't explain gets written down as unexplained. `g13`'s 12.5% got traced all the way to the page table. `g05`'s 4% never did, and it's still in the roadmap with "unresolved" next to it.
 
 i still don't think of myself as someone who writes assembly. but i understand now what a backend has to decide, why it has to decide it, and what breaks when it gets it wrong. that's what i wanted when i started.
 
@@ -884,7 +1120,7 @@ a computer's processor doesn't understand go. it only understands very small, ve
 
 a compiler is a translator. it takes a program written in a language people can read, and translates it, step by step, into those tiny instructions. and it has to be perfect, because if the translation is even a little wrong, the program does the wrong thing and nobody tells you.
 
-**aether is my own translator for go.** it doesn't know every word of the language yet, and when it doesn't know something, it says so instead of guessing.
+**aether is my own translator for go.** it doesn't know every word of the language, and it was never meant to. when it doesn't know something, it says so instead of guessing.
 
 and if you made it this far without most of this post meaning much to you, that's okay. most of it didn't mean much to me either, until i built it.
 
