@@ -1,8 +1,9 @@
 ---
 title: "Building Atlas: Inside a Go Model Checker"
-description: An explicit-state model checker and assignment optimizer written in Go with only the standard library. How it explores every interleaving of a model, rebuilds counterexamples by replay, refuses to call a bounded run verified, and what its benchmarks did and didn't show.
+description: An explicit-state model checker and assignment optimizer written in Go with only the standard library, now with a CLI. How it explores every interleaving of a model, rebuilds counterexamples by replay, refuses to call a bounded run verified, and what three measured performance changes did and didn't show.
 date: 2026-10-29
-tags: [go, model-checking, concurrency, systems]
+updated: 2026-12-07
+tags: [go, model-checking, concurrency, systems, performance, cli]
 published: true
 project: Atlas
 github: https://github.com/stevenstank/atlas
@@ -19,24 +20,33 @@ by the time i started it, i already had forge, bolt and dispatch. a container ru
 
 you give it a model: some initial states, and a function that, for any state, lists the states that can come next. atlas visits every reachable state breadth-first, recognizes states it has already seen, checks your invariants, and when one fails, hands you the exact sequence of steps that got there.
 
-it also has a second package, an optimizer for small assignment problems, which i'll get to.
+it also has a second package, an optimizer for small assignment problems, and a command-line tool that runs both. i'll get to those.
 
 <div class="facts">
-<div class="fact"><b>v0.1.0</b><span>first tagged release, api may still change</span></div>
+<div class="fact"><b>v0.1.0</b><span>the only tagged release, api may still change</span></div>
 <div class="fact"><b>0</b><span>dependencies outside the standard library</span></div>
 <div class="fact"><b>5</b><span>ways a run can end, only one of them "verified"</span></div>
 <div class="fact"><b>1,000</b><span>random graphs checked against an independent explorer</span></div>
 </div>
 
-it's a library, not a cli. it needs go 1.26, and you add it with:
+it started as a library, and the library is still the core. it needs go 1.26, and you add it with:
 
 ```bash
 go get github.com/stevenstank/atlas@v0.1.0
 ```
 
+there's also an `atlas` command now, which runs registered models and optimization problems from the shell. it came after v0.1.0 (so did the phase 4 performance work), so for now you install it from a checkout:
+
+```bash
+go install ./cmd/atlas
+atlas check jugs
+```
+
+more on it further down.
+
 <div class="callout callout--limit">
 <span class="callout-title">what it checks, and what it doesn't</span>
-<p>atlas checks the model you write, not your production go code. the model is a separate thing, and a bug in the gap between model and code is invisible to it. an exhaustive run proves that every reachable state of that model, at the sizes you configured, satisfies your invariants. it says nothing about 4 nodes when you checked 3, nothing about liveness ("eventually x happens"), and nothing about whether your invariants were the right ones.</p>
+<p>atlas checks the model you write against its api, not your production go code, and not arbitrary go programs. the model is a separate thing, and a bug in the gap between model and code is invisible to it. an exhaustive run proves that every reachable state of that model, at the sizes you configured, satisfies your invariants. it says nothing about 4 nodes when you checked 3, nothing about liveness ("eventually x happens"), and nothing about whether your invariants were the right ones.</p>
 </div>
 
 here are two processes. each one adds 1 to a shared counter.
@@ -137,9 +147,9 @@ the reason it isn't `iter.Seq2` is a small detail. the go spec says that after `
 
 the third method, `AppendKey`, is how atlas knows two states are the same state.
 
-two states are the same if and only if their keys are equal, byte for byte. not if their hashes match. not if they look similar. the visited set is about as plain as it gets:
+two states are the same if and only if their keys are equal, byte for byte. not if their hashes match. not if they look similar. the first visited set was about as plain as it gets:
 
-`core/store.go`
+`core/store.go` (the phase 1 layout)
 
 ```go
 type Store struct {
@@ -151,7 +161,28 @@ type Store struct {
 }
 ```
 
-go's map hashes the key and then compares the full string, so a hash collision between two different states can't merge them. that's the whole reason this is a `map[string]StateID` and not a set of 64-bit hashes.
+go's map hashes the key and then compares the full string, so a hash collision between two different states can't merge them. that's the whole reason it was a `map[string]StateID` and not a set of 64-bit hashes.
+
+phase 4 replaced that map with a key arena and an open-addressing table (more on that below), and the rule carried over unchanged. a matching hash tag is only a candidate. a state counts as already seen only if its stored bytes equal the new key in full:
+
+`core/store.go`
+
+```go
+type Store struct {
+	seed  maphash.Seed
+	hash  func([]byte) uint64 // tests only: replaces maphash to force collisions
+	table []uint64            // len is a power of two, or 0 before the first Add
+	mask  uint64
+
+	chunks [][]byte // the arena; only the last chunk has spare capacity
+	ref    []uint64 // key of id: chunk index << 32 | offset in the chunk
+	klen   []uint32 // key of id: length
+
+	parent []StateID
+	edge   []uint32
+	depth  []uint32
+}
+```
 
 tools like tlc store fingerprints instead, which saves a lot of memory but makes "every state was checked" a probabilistic statement. atlas doesn't have a mode like that. if one ever gets added, it has to be opt-in and its results have to be labeled as probabilistic.
 
@@ -235,7 +266,7 @@ the edge ordinal is just "this state was the k-th thing its parent's `Next` call
 		}
 ```
 
-so the trace costs about 8 bytes per state to remember (a 4-byte parent and a 4-byte ordinal), and rebuilding it costs some extra `Next` calls, paid once, only when there's actually a violation. in the benchmarks, rebuilding the deepest counterexample in the suite took about 40 µs of a ~160 ms run.
+so the trace costs about 8 bytes per state to remember (a 4-byte parent and a 4-byte ordinal), and rebuilding it costs some extra `Next` calls, paid once, only when there's actually a violation. in the phase 3 baseline benchmarks, rebuilding the deepest counterexample in the suite took about 40 µs of a ~160 ms run.
 
 the important case is the last one. replay only works if the model is deterministic, so every replayed state's key gets compared with the key that was stored when it was first discovered. if they differ, the model isn't deterministic, and atlas reports a `ModelError` instead of handing you a trace that doesn't actually lead anywhere.
 
@@ -303,11 +334,13 @@ type guard struct {
 }
 ```
 
+(since phase 4, the guard for `Next` calls is a field on the engine instead of a fresh allocation per call. each call gets a new generation number, and its `emit` closure captures that number, so a closure from a call that already returned is still recognized as stale.)
+
 an `emit` after `false` is detected. an `emit` on a callback whose call has already returned is caught on a best-effort basis, if the run is still going when it happens. once any contract violation is detected, it becomes the run's result, and nothing the model does afterwards (another emission, an invariant failure, a panic) replaces it.
 
 one of these was a real hole. the original contract didn't say whether `emit` could be called from inside `AppendKey` or an invariant while the engine was in the middle of handling another emission. the engine encodes keys into one reused buffer, so a nested call overwrote the outer key. on the 3×3 grid, the state `(1,0)` got mistaken for a duplicate of the nested `(0,2)`, and the run reported `Exhausted` with 7 of the 9 reachable states.
 
-that's now a contract violation, detected on every same-goroutine call, with regression tests for the nested call from `AppendKey` and from an invariant. it came out of a review of one of the planned performance changes (more on that below). nothing had been optimized yet. the review just showed that the contract didn't cover that case.
+that's now a contract violation, detected on every same-goroutine call, with regression tests for the nested call from `AppendKey` and from an invariant. it came out of a review of one of the planned performance changes (more on that below). nothing had been optimized at that point. the review just showed that the contract didn't cover that case.
 
 panics get one more distinction. `recover` catches them at the call boundary, but the engine tracks whether model code is actually on the stack:
 
@@ -337,6 +370,11 @@ a model checker that's wrong does more harm than not having one, because people 
 - **a reference explorer.** a deliberately naive bfs in a test-only package that shares no code with `core` or `check`. for every reference model and for 1,000 random graphs, atlas has to produce the same set of reachable keys, with the same depth for every state.
 - **broken variants.** the three protocol models (a concurrent register, the alternating-bit protocol, a task queue with crashes) each have a deliberately broken version, to prove their invariants can fail at all. a weak invariant passes very easily.
 - **independent replay.** those counterexamples are pinned action by action and replayed by a test helper that doesn't use the engine's own replay, so a bug in replay can't hide itself.
+- **the old layout as an oracle.** when phase 4 replaced the visited set, the new store was tested against the original map layout on the engine's lookup-then-add sequence, including with a hash function forced to collide, empty keys, keys that are prefixes of each other, and keys spanning several arena chunks. the conformance and reference-explorer tests then had to pass unchanged.
+- **brute force for the optimizer.** 500 random instances, complete and limited, checked against brute force. branch-and-bound has to return the same assignment as exhaustive search on every one.
+- **the cli through its entry point.** `cli.Run` takes its arguments, context and writers as parameters, so the tests drive every command, flag, exit code and json key directly, including the two-stage interrupt through a fake signal channel. the `atlas` command's own tests run every built-in model and problem, with and without parameters.
+
+as of the last commit, `gofmt -l` prints nothing, and `go vet ./...`, `go test ./...` and `go test -race ./...` all pass.
 
 ## why is there an optimizer in here?
 
@@ -428,9 +466,9 @@ one honest note on "shared core": right now `optimize` imports neither `core` no
 
 this is the section where it's easiest to overclaim.
 
-**no optimization has been implemented in atlas.** phase 3 of the roadmap was about building a trusted, reproducible measurement of the unoptimized engine. so there's no speedup to report, and none is claimed.
+the benchmarking came in two parts. phase 3 of the roadmap was about building a trusted, reproducible measurement of the unoptimized engine, before any optimization existed. phase 4 came later and actually changed the code. when this post was first published, only phase 3 was done, and there was no speedup to report.
 
-that isn't because i didn't care about speed. the goal was always to make atlas measurably faster, not to call it fast. but "measurably" is the important word. the baseline benchmarking didn't establish a statistically supported speedup (it measured the same unoptimized engine, so there was nothing to speed up yet), and phase 4, where the actual optimization happens, is still ahead. i'd rather measure first and trust what the numbers say than claim an improvement because it sounds good.
+that wasn't because i didn't care about speed. the goal was always to make atlas measurably faster, not to call it fast. but "measurably" is the important word. the baseline measured the same unoptimized engine twice, so there was nothing to speed up yet. i'd rather measure first and trust what the numbers say than claim an improvement because it sounds good.
 
 the suite is 21 workloads: grids of up to 2.56 million states, the 8-puzzle (181,440 states), two-phase commit, the alternating-bit protocol, a task queue with a deep counterexample, and a held-out register model that isn't allowed to guide any future optimization. every single run checks its result (status, state count, transitions, and for violations the trace length and a replay). a fast wrong answer fails the run.
 
@@ -451,35 +489,166 @@ the second campaign passed, barely:
 
 that's "no significant difference detected", not "the two sets are equivalent". set b was slower in 18 of 21 workloads. the allocations matched to within 0.02%, so the same work was done, and the slowdown started partway through set a and stayed. it looks like the machine's state shifted during the session. since set b always runs after set a, the campaign can't separate that from a set effect.
 
-that result is still useful for later. on this machine (a ryzen 7 7435hs under wsl2), a few percent between two sequential sessions can't be told apart from drift. so a future "this change made it 4% faster" claim wouldn't mean anything unless the two builds are interleaved in one session and compared with a rule fixed in advance.
+that result is still useful for later. on this machine (a ryzen 7 7435hs under wsl2), a few percent between two sequential sessions can't be told apart from drift. so a later "this change made it 4% faster" claim wouldn't mean anything unless the two builds are interleaved in one session and compared with a rule fixed in advance. that's exactly how phase 4 ended up being measured.
 
-the profiles did say where the time goes:
+the phase 3 profiles did say where the time went:
 
-- **the visited set dominates.** on the 2.56M-state grid, `Store.Lookup` and `Store.Add` were 81% of the engine's cpu samples. map growth alone was about a quarter.
-- **about 3 allocations per admitted state** come from the engine: the key string, the emit closure, and the guard.
-- **some of the cost is the model's.** in two-phase commit, `fmt.Sprintf` for action labels was 38% of the engine samples, for labels the search throws away. they only matter if there's a trace to print.
+- **the visited set dominated.** on the 2.56M-state grid, `Store.Lookup` and `Store.Add` were 81% of the engine's cpu samples. map growth alone was about a quarter.
+- **about 3 allocations per admitted state** came from the engine: the key string, the emit closure, and the guard.
+- **some of the cost was the model's.** in two-phase commit, `fmt.Sprintf` for action labels was 38% of the engine samples, for labels the search throws away. they only matter if there's a trace to print.
 
-## phase 4 hasn't started
+## phase 4: three changes, each one measured
 
-phase 4 is where the performance work would happen, and it's not started.
+the bottleneck report proposed candidates, each with its evidence and risk: work out why the per-state cost grows at scale, try a different visited-set layout, remove the per-expansion allocations, cut slice regrowth in the store, and decide what the model-side costs in the suite should measure.
 
-the bottleneck report proposes candidates, each with its evidence and risk: work out why the per-state cost grows at scale, try a different visited-set layout, remove the per-expansion allocations, cut slice regrowth in the store, and decide what the model-side costs in the suite should measure. they're proposals, and nothing has been implemented.
+the rule for taking any of them didn't change: pass every correctness test, show before and after `benchstat` results on the fixed suite, and keep exact identity, shortest traces and determinism. if a change can't keep those, it's rejected, however fast it is.
 
-every one of them has to pass every correctness test, show before and after `benchstat` results on the fixed suite, and keep exact identity, shortest traces and determinism. if a change can't keep those, it's rejected, however fast it is.
+the measurement changed, though, because of what phase 3 had shown. two sequential `testing.B` runs of the *same* build in one wsl2 session disagreed on 10 of the 21 workloads. so every phase 4 change was measured as an interleaved a/b: build the old and new test binaries, run them alternately for 10 rounds, flip which one goes first each round, and compare with `benchstat` at α = 0.05. same machine as before (ryzen 7 7435hs, wsl2, go 1.26.1), and every run still checks its semantic result.
 
-the allocation one shows why that rule is there. two of the three engine allocations per state are the emit closure and the guard. but the per-call guard is exactly what lets atlas detect a model that keeps an old `emit` and calls it later. reuse one emitter and that detection has to be rebuilt another way. reviewing that candidate is where the nested-emit hole turned up, and nothing from it has been implemented.
+three changes landed.
 
-## things atlas doesn't do yet
+### 1. the optimizer stopped rebuilding its assignment
 
-some of these are deliberate, some are just not done:
+before every `Feasible`, `Objective`, `Prune` or `Bound` call, the optimizer rebuilt the assignment slice from domain positions, one index lookup per variable, so a callback could never see values an earlier callback had changed. now the search keeps a second slice of current values in step with the positions as it assigns them, and before each callback it just `copy`s that slice. the callback still gets its own slice, so the isolation guarantee is the same.
 
-- **parallel exploration.** a parallel bfs can choose a different parent for the same state depending on scheduling, which changes the trace and can break the shortest-trace guarantee. there are options (level-synchronous with deterministic tie-breaking keeps it), but the decision is open and nothing is built.
-- **state-space reductions** like symmetry and partial-order reduction. possible research items, each needing its own soundness argument first.
-- **liveness and temporal logic.** not planned. atlas checks safety invariants over single states.
-- **optimizing over reachable states**, a proven bound for interrupted optimizer runs, and best-first search. all deferred.
-- **a faster visited set.** the current `map[string]StateID` is the simplest correct design, picked on purpose so there would be something trustworthy to measure against.
+this one came with new benchmarks (`optimize/bench_test.go`: knapsack instances of 16, 20 and 24 items, exhaustive and branch-and-bound, plus a problem with no constraints and a trivial objective, which isolates the solver's own overhead):
 
-the versioning reflects that. under the v0.x policy, patch releases don't break the covered api, and a change to a documented verdict, trace or counted statistic for the same model counts as a breaking change even if no signature changes. but `core.Store`, `core.Queue` and the related ids are exported only because `check` uses them, and they're explicitly *not* covered, because phase 4 might replace them. the package docs say that up front instead of pretending they're stable.
+<div class="facts">
+<div class="fact"><b>−16% to −52%</b><span>sec/op across <code>BenchmarkSolve</code></span></div>
+<div class="fact"><b>−52%</b><span>the largest drop, on the overhead-only problem at 24 variables</span></div>
+</div>
+
+the extra slice costs one more allocation per `Solve` call (4 → 5), not per callback.
+
+### 2. a new visited set
+
+this was the big one. profiling at the start of phase 4 had `Store.Lookup` and `Store.Add` at 64–78% of the engine's cpu, and the lookup and map-growth cost per state *rose* with the state count. so the `map[string]StateID` was replaced:
+
+- **a key arena.** every admitted key is copied once into append-only byte chunks. the first chunk is 256 B and each new one doubles, up to 1 MiB. keys never move during a run.
+- **an open-addressing table.** a `[]uint64` with linear probing, doubled before it gets more than 3/4 full. each slot holds the high 32 bits of the key's `hash/maphash` hash and the state id. growing the table only needs those stored tags, not the keys, and since the table holds no pointers, the gc never scans it.
+- **exact comparison, still.** a tag match is only a candidate. `Lookup` says "seen" only when the stored bytes equal the key in full (`bytes.Equal`). collisions, even identical tags, can't merge two different states.
+
+the hash seed is random per store, but it only decides where a key sits in the table, never which ids get assigned or in what order, so results stay deterministic. the new layout does have one limit the map didn't: a key's length is stored as a `uint32`, so a key over 4 GiB − 1 bytes makes `Add` panic instead of being truncated.
+
+measured against the previous commit:
+
+<div class="facts">
+<div class="fact"><b>−7% to −49%</b><span>wall time on 20 of the 21 suite workloads</span></div>
+<div class="fact"><b>B4</b><span>the one with no significant difference (the 13-state water-jug model)</span></div>
+<div class="fact"><b>−15.6%</b><span>wall time on the held-out v1 register model</span></div>
+<div class="fact"><b>−5% to −38%</b><span>peak rss, from one-shot <code>atlasbench</code> runs</span></div>
+</div>
+
+the largest drops were on the largest grids, which fits the per-state cost having grown with the map. on the 2.56M-state grid, B2/k=40 went from 2.476 s to 1.366 s (−44.8%).
+
+it wasn't free everywhere: the largest runs did 3–19% *more* gc cycles. and every new key is still hashed twice, once by `Lookup` and once by `Add`.
+
+### 3. one less allocation per expansion
+
+the baseline engine allocated a fresh guard for every `Next` call, plus the `emit` closure that points at it. now the engine holds the guard for the current call itself, and each call gets a generation number that its closure captures by value. a closure whose generation isn't the current one belongs to a call that has already returned, so it's checked against a guard that is never active, and the "emit after return" detection still works.
+
+<div class="facts">
+<div class="fact"><b>exactly 1</b><span>allocation fewer per expanded state, on every suite workload</span></div>
+<div class="fact"><b>−3% to −10%</b><span>wall time on all 20 workloads besides v1</span></div>
+<div class="fact"><b>−11.4%</b><span>wall time on v1</span></div>
+</div>
+
+on B7 (the broken task queue with a 21-step counterexample), that took allocations from about 327k to about 164k per run, with 163,300 expanded states. so roughly half of that run's allocations had been guards.
+
+the closure stayed. this is the candidate whose review turned up the nested-emit hole, and it's also where the rule about guarantees actually bit. removing the closure too would mean reusing one `emit` across calls, and then a model that kept an old `emit` and called it later would be indistinguishable from one using the current one. the model contract says that has to be detectable, so the closure allocation is the price of that check.
+
+<div class="callout callout--limit">
+<span class="callout-title">what these numbers are, and aren't</span>
+<p>each figure is one interleaved a/b on one machine, comparing a change with the commit just before it. they are wall-time, allocation and peak-rss measurements, not cpu-profile shares, and they aren't multiplied into a single "x times faster" number, because each change was measured against a different base. no new phase 3-style baseline campaign has been run on the final engine, so there's no fresh baseline to quote. and the raw data lives on the measuring machine, not in the repo.</p>
+</div>
+
+some candidates weren't taken: changing the key encoding, changing how the frontier stores states, and hashing each key once instead of twice. they're still open.
+
+## atlas has a cli now
+
+when this post first went up, atlas was library-only. it now ships an `atlas` command:
+
+```text
+atlas check [flags] <model>
+atlas solve [flags] <problem>
+atlas list [--format text|json]
+atlas version [--format text|json]
+atlas help [command]
+```
+
+the obvious question is how a cli loads your model. it doesn't, at runtime. a model is a go value with type parameters and callbacks. go can't instantiate a generic type at runtime, `plugin` is tied to one platform and one exact toolchain build, and putting a process boundary around every `Next` call would cost far more than the search. so the runner is a library, package `cli`, and models are registered at compile time. `cmd/atlas` is a thin `main` that registers the reference models and a knapsack problem.
+
+for your own model, you write the same few lines:
+
+```go
+func main() {
+	r := cli.NewRegistry()
+	if err := cli.AddCheck(r, "mutex", "two-process mutex", Mutex{N: 2},
+		[]check.Invariant[MutexState]{{Name: "MutualExclusion", Holds: mutualExclusion}}); err != nil {
+		panic(err)
+	}
+	cli.Main(r)
+}
+```
+
+and get the same commands, flags, json output and exit codes. models can also declare parameters (`AddCheckFunc`, `AddSolveFunc`), which you set with `--param name=value`.
+
+here's the water-jug puzzle from the built-ins:
+
+<div class="terminal">
+<div class="terminal-bar"><span></span><span></span><span></span><em>atlas check jugs</em></div>
+<pre class="terminal-body"><code><b>Violation: invariant "NotFour" is violated; counterexample has 6 steps</b>
+counterexample: invariant "NotFour" fails after 6 steps
+  step 0: initial state
+          {B:0 S:0}
+  step 1: FillBig
+          {B:5 S:0}
+  step 2: BigToSmall
+          {B:2 S:3}
+  step 3: EmptySmall
+          {B:2 S:0}
+  step 4: BigToSmall
+          {B:0 S:2}
+  step 5: FillBig
+          {B:5 S:2}
+  step 6: BigToSmall
+          {B:4 S:3}
+  the state after step 6 violates "NotFour"
+states 13, transitions 38, terminal states 0, max depth 6</code></pre>
+</div>
+
+`check` text output is exactly the library's `Result.String`, so nothing is reworded on the way out. the limits are flags: `--max-depth`, `--max-states`, `--max-heap`, `--timeout`, `--check-interval`, and `--detect-mutation`. `solve` takes `--strategy auto|exhaustive|bnb`, `--max-evals`, `--timeout` and `--verify-pruning`.
+
+the part i cared about most was the exit codes, because they're the "no `OK bool`" rule again, for shell scripts:
+
+<div class="diagram">
+<div class="diagram-title">exit codes</div>
+<div class="nodes">
+<div class="node node--accent"><b>0</b><span>conclusive success: <code>Exhausted</code>, <code>Optimal</code></span></div>
+<div class="node"><b>1</b><span>conclusive negative: <code>Violation</code>, <code>Infeasible</code></span></div>
+<div class="node"><b>2</b><span>usage error: bad flag, unknown name, invalid parameter or config</span></div>
+<div class="node"><b>3</b><span>inconclusive: <code>Bounded</code>, <code>Incomplete</code>, <code>BestFound</code>, <code>NoneFound</code></span></div>
+<div class="node"><b>4</b><span>model error, or a panic while building the model</span></div>
+<div class="node"><b>5</b><span>internal error, like stdout failing</span></div>
+</div>
+<div class="diagram-caption">a bounded run exits 3, not 0. a script that only checks for success can't mistake it for a pass. (a second interrupt exits 130.)</div>
+</div>
+
+for example, a 10^6-state grid with a 50 ms timeout:
+
+```text
+$ atlas check grid --param d=6 --param k=10 --timeout 50ms
+Incomplete: NOT VERIFIED (DeadlineExceeded): no conclusion: run interrupted (DeadlineExceeded)
+states 99483, transitions 449149, terminal states 0, max depth 18
+$ echo $?
+3
+```
+
+(the counts will differ from run to run, since a timeout depends on how far the search got.)
+
+`--format json` gives a versioned report (`"schema": 1`) with the status, the claim, `verified` (true only for `Exhausted`), the counterexample with each state's `fmt` text and its json encoding, the limits that were applied, and every counter in `check.Stats`. for a `Bounded` result it also reports which limit applied and, for a state limit, the depth below which every state was admitted. to get those without parsing text, `check.Result` gained two methods, `BoundLimit` and `CompleteBelow`. they're additive and change no existing behavior.
+
+interrupts take two steps. the first ctrl-c cancels the run's context, the engine notices at its next scheduled check, and you get the partial result as `Incomplete` with exit code 3. a model callback that never returns can't see that cancellation, so a second ctrl-c exits immediately with 130 and no report.
 
 ## what building it taught me
 
@@ -487,9 +656,9 @@ the bfs loop in atlas fits on one screen. if model checking were just "visit eve
 
 most of the work went into making every result mean exactly what it says. what counts as the same state. what `Bounded` is allowed to claim. what happens when the model misbehaves. what a benchmark result actually supports. a lot of the repository is documents (semantics, decisions, conformance tables) written before the code they describe, and some of them are corrections: a rule that couldn't be implemented, a contract with a hole, a benchmark criterion that would have failed by chance.
 
-and the honest version of the performance story is that there isn't one yet. there's a baseline measured under a rule fixed before the data, a list of where the time goes, and a rule for what has to be true before anyone gets to say "faster".
+the performance story ended up following the same pattern. first a baseline, measured under a rule fixed before the data. then a list of where the time went. then three changes, each one picked from a profile, each one kept only because every correctness test still passed, and each one measured against the commit before it in an interleaved run. the biggest one cut wall time by 7–49% on 20 of 21 workloads. one change i wanted, removing the emit closure, didn't happen at all, because it would have cost a guarantee.
 
-that's where atlas is right now.
+atlas is finished in the sense i set out for it. the engine, the protocol models, the optimizer, the performance work and the cli are all done, documented and tested. it checks models written against its api, gives you a shortest counterexample when an invariant fails, and only says "verified" when it explored everything. what's left is optional: a fresh baseline, a new release tag, and research items like parallel search and state-space reductions, which would each need their own soundness argument and decision record before any code.
 
 ## if you're not a tech person
 

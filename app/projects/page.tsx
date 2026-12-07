@@ -39,10 +39,10 @@ const featuredProjects: Project[] = [
   {
     title: "Atlas",
     description:
-      "An explicit-state model checker and assignment optimizer in Go. It checks safety invariants, produces counterexample traces, and solves assignment problems with branch-and-bound.",
+      "An explicit-state model checker and assignment optimizer in Go. It checks safety invariants on models written against its API, produces shortest counterexample traces, and solves assignment problems with branch-and-bound. A CLI runs registered models and problems with text or JSON reports and distinct exit codes.",
     github: "https://github.com/stevenstank/atlas",
-    tech: ["Go 1.26", "Stdlib only", "Model Checking", "Branch-and-Bound"],
-    status: "Released · v0.1.0",
+    tech: ["Go 1.26", "Stdlib only", "Model Checking", "Branch-and-Bound", "CLI"],
+    status: "Completed",
     featured: true,
     category: "Systems Engineering / Go",
     writeup: {
