@@ -4,8 +4,9 @@
   --background: #0b0b0b;
   --foreground: #faf8f5;
   --foreground-secondary: #9ca3af;
-  --accent: #f59e0b;
-  --accent-secondary: #f97316;
+  /* The one accent. Links, the active nav item and small highlights only. */
+  --accent: #f4b942;
+  --accent-secondary: #f7cb70;
 }
 
 @theme inline {
@@ -92,12 +93,11 @@ body::after {
 .prose h4,
 .prose h5,
 .prose h6 {
-  color: #F4B942;
+  color: var(--foreground);
   font-weight: 500;
   line-height: 1.25;
   margin-top: 1.5em;
   margin-bottom: 0.5em;
-  text-shadow: 0 0 8px rgba(244, 185, 66, 0.2), 0 0 16px rgba(244, 185, 66, 0.1);
 }
 
 .prose h1 {
@@ -120,24 +120,14 @@ body::after {
 
 .prose a {
   color: var(--accent);
-  text-decoration: none;
+  text-decoration: underline;
+  text-decoration-color: rgba(244, 185, 66, 0.35);
+  text-underline-offset: 2px;
+  transition: text-decoration-color 0.2s ease;
 }
 
 .prose a:hover {
-  text-decoration: underline;
-}
-
-.prose a.project-link {
-  color: #F4B942;
-  text-decoration: underline;
-  text-decoration-color: rgba(244, 185, 66, 0.4);
-  text-underline-offset: 2px;
-  transition: all 0.2s ease;
-}
-
-.prose a.project-link:hover {
-  text-decoration-color: #F4B942;
-  text-shadow: 0 0 8px rgba(244, 185, 66, 0.2);
+  text-decoration-color: var(--accent);
 }
 
 .prose strong {
@@ -305,10 +295,10 @@ body::after {
 
 .prose .callout--kernel {
   border-color: rgba(244, 185, 66, 0.3);
-  border-left-color: #F4B942;
+  border-left-color: var(--accent);
   background: rgba(244, 185, 66, 0.06);
 }
-.prose .callout--kernel .callout-title { color: #F4B942; }
+.prose .callout--kernel .callout-title { color: var(--accent); }
 
 /* --- Terminal --- */
 
@@ -329,15 +319,12 @@ body::after {
   background: #09090b;
 }
 
+/* Posts still carry the three window-dot spans; the chrome is dropped. */
 .prose .terminal-bar span {
-  width: 0.6rem;
-  height: 0.6rem;
-  border-radius: 9999px;
-  background: #3f3f46;
+  display: none;
 }
 
 .prose .terminal-bar em {
-  margin-left: 0.75rem;
   font-style: normal;
   font-family: var(--font-geist-mono), monospace;
   font-size: 0.72rem;
@@ -366,7 +353,7 @@ body::after {
 }
 
 .prose .terminal-body b {
-  color: #F4B942;
+  color: var(--accent);
   font-weight: 500;
 }
 
@@ -423,7 +410,7 @@ body::after {
   background: rgba(244, 185, 66, 0.06);
 }
 
-.prose .layer--accent .layer-label { color: #F4B942; }
+.prose .layer--accent .layer-label { color: var(--accent); }
 
 .prose .nodes {
   display: grid;
@@ -459,7 +446,7 @@ body::after {
   background: rgba(244, 185, 66, 0.07);
 }
 
-.prose .node--accent b { color: #F4B942; }
+.prose .node--accent b { color: var(--accent); }
 
 .prose .flow-arrow {
   text-align: center;
@@ -520,7 +507,7 @@ body::after {
 .prose .step code {
   background: transparent;
   padding: 0;
-  color: #F4B942;
+  color: var(--accent);
   font-size: 0.95em;
 }
 
@@ -579,7 +566,6 @@ body::after {
   font-family: var(--font-geist-mono), monospace;
   font-size: 0.78rem;
   color: rgba(250, 248, 245, 0.92);
-  text-shadow: none;
 }
 
 .prose .panel ul {
@@ -597,7 +583,7 @@ body::after {
 .prose .panel--bad { border-color: rgba(244, 63, 94, 0.28); }
 .prose .panel--bad h5 { color: #fda4af; }
 .prose .panel--good { border-color: rgba(244, 185, 66, 0.32); }
-.prose .panel--good h5 { color: #F4B942; }
+.prose .panel--good h5 { color: var(--accent); }
 
 /* Small fact strip */
 
@@ -619,7 +605,7 @@ body::after {
   display: block;
   font-size: 1.15rem;
   font-weight: 500;
-  color: #F4B942;
+  color: var(--accent);
   line-height: 1.2;
 }
 

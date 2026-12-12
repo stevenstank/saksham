@@ -12,11 +12,11 @@ interface RelatedProjectProps {
 export function RelatedProject({ name, description, github, href }: RelatedProjectProps) {
   return (
     <div className="mt-16 pt-8 border-t border-zinc-900">
-      <h3 className="text-sm text-foreground-secondary mb-4">Related Project</h3>
-      <div className="p-5 sm:p-6 rounded-xl border border-zinc-900 bg-zinc-950/30 hover:border-zinc-800 transition-all duration-300 hover:-translate-y-1 hover:shadow-lg hover:shadow-zinc-900/20">
+      <h3 className="font-mono text-xs uppercase tracking-widest text-foreground-secondary mb-4">Related Project</h3>
+      <div className="p-5 sm:p-6 rounded-xl border border-zinc-900 bg-zinc-950/30">
         <div className="space-y-4">
           <div>
-            <h4 className="text-xl font-medium text-foreground mb-2" style={{ textShadow: '0 0 8px rgba(250, 250, 250, 0.1)' }}>
+            <h4 className="text-xl font-medium text-foreground mb-2">
               {name}
             </h4>
             <p className="text-base text-foreground-secondary leading-relaxed">
@@ -35,7 +35,7 @@ export function RelatedProject({ name, description, github, href }: RelatedProje
             </a>
             <Link
               href={href}
-              className="inline-flex items-center gap-2 py-2 text-sm text-[#F4B942] hover:text-[#f5c76b] transition-colors"
+              className="inline-flex items-center gap-2 py-2 text-sm text-accent hover:text-accent-secondary transition-colors"
             >
               View Project
               <ArrowRight className="h-4 w-4" />

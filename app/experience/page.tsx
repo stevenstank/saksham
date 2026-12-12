@@ -1,12 +1,13 @@
 import { Container } from "@/components/container";
 import { Section } from "@/components/section";
+import { PageHeader } from "@/components/page-header";
 
 const experience = [
   {
     title: "Software Engineering Intern",
     organization: "Stealth Startup",
-    period: "April 2026 — July 2026",
-    description: "Worked across backend and full-stack features, shipped production code, built internal tools, improved existing systems and spent far too much time debugging things that turned out to be one missing semicolon.",
+    period: "Apr 2026 – Jul 2026",
+    description: "Worked across backend and full-stack features: shipped production code, built internal tools and improved existing systems.",
     tech: ["Next.js", "TypeScript", "Strapi", "PostgreSQL", "AI"],
   },
 ];
@@ -16,39 +17,31 @@ export default function ExperiencePage() {
     <Container>
       <Section>
         <div className="space-y-10">
-          <div>
-            <h1 className="text-5xl sm:text-6xl font-medium text-[#F4B942] tracking-tight mb-6 sm:mb-8" style={{ textShadow: '0 0 8px rgba(244, 185, 66, 0.2), 0 0 16px rgba(244, 185, 66, 0.1)' }}>
-              Experience
-            </h1>
-            <p className="text-lg sm:text-xl text-foreground-secondary max-w-3xl leading-relaxed">
-              My professional journey in developing.
-            </p>
-          </div>
+          <PageHeader title="Experience" />
 
-          <div className="space-y-12">
-            {experience.map((item, index) => (
-              <div key={index} className="relative pl-8 pb-12 border-l border-zinc-900 last:pb-0 last:border-l-0">
-                <div className="absolute left-0 top-0 h-3 w-3 -translate-x-[6px] rounded-full bg-zinc-700" />
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <p className="text-sm text-foreground-secondary">{item.period}</p>
-                    <h3 className="text-2xl font-medium text-foreground" style={{ textShadow: '0 0 8px rgba(250, 250, 250, 0.1)' }}>{item.title}</h3>
-                    <p className="text-base text-accent">{item.organization}</p>
-                  </div>
-                  <p className="text-base text-foreground-secondary leading-relaxed max-w-2xl">
-                    {item.description}
-                  </p>
-                  <div className="flex flex-wrap gap-2 pt-2">
-                    {item.tech.map((tech) => (
-                      <span key={tech} className="text-xs text-foreground-secondary px-2 py-1 rounded-md bg-zinc-900/50 border border-zinc-800">
-                        {tech}
-                      </span>
-                    ))}
-                  </div>
+          <ul className="border-t border-zinc-900">
+            {experience.map((item) => (
+              <li key={`${item.organization}-${item.period}`} className="border-b border-zinc-900 py-6 space-y-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                  <h2 className="text-xl font-medium text-foreground">
+                    {item.title}
+                    <span className="text-foreground-secondary font-normal"> · {item.organization}</span>
+                  </h2>
+                  <p className="font-mono text-xs text-zinc-500">{item.period}</p>
                 </div>
-              </div>
+                <p className="text-base text-foreground-secondary leading-relaxed max-w-2xl">
+                  {item.description}
+                </p>
+                <ul className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-zinc-500" aria-label="Stack">
+                  {item.tech.map((tech) => (
+                    <li key={tech}>
+                      {tech}
+                    </li>
+                  ))}
+                </ul>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
       </Section>
     </Container>

@@ -64,16 +64,22 @@ const markdown = new Marked({
   },
 });
 
-// Caching is a build-time optimization only. getPosts is called by several
-// pages and by generateStaticParams, and re-reading, parsing and Shiki-
-// highlighting every post each time is wasted work during a production build.
+// Parsing and Shiki-highlighting a post is the expensive part, and several
+// pages (the home page included) list posts on every request. Each post is
+// cached by its file's path and modification time, so an unchanged post is
+// rendered once, while an edited post is picked up on the next request even
+// in development (content/ is not part of the module graph, so no HMR fires).
 //
-// In development it is actively wrong: content/ is not part of the module
-// graph, so editing a post triggers no HMR and nothing invalidates this map.
-// The post stays stale until the dev server is restarted.
-const CACHE_POSTS = process.env.NODE_ENV === 'production';
-
-let postsCache: Map<string, Post[]> | null = null;
+// Re-rendering every post on every dev request retained tens of MB per page
+// load in the dev server until it ran out of heap.
+//
+// The map lives on globalThis so module re-evaluation in dev does not drop it
+// and start a second copy. It holds at most one entry per post file.
+type CachedPost = { mtimeMs: number; post: Post };
+const globalForPosts = globalThis as typeof globalThis & {
+  __postCache?: Map<string, CachedPost>;
+};
+const postCache = (globalForPosts.__postCache ??= new Map());
 
 export interface Post {
   slug: string;
@@ -98,12 +104,6 @@ export interface Post {
 // Every post with `published` not set to false, newest first, including
 // coming-soon announcements. Pages use getPosts / getUpcomingPosts below.
 async function loadPosts(type: 'blog' | 'projects'): Promise<Post[]> {
-  const cacheKey = type;
-  
-  if (CACHE_POSTS && postsCache?.has(cacheKey)) {
-    return postsCache.get(cacheKey)!;
-  }
-
   const dir = path.join(CONTENT_DIR, type);
   
   if (!fs.existsSync(dir)) {
@@ -114,13 +114,19 @@ async function loadPosts(type: 'blog' | 'projects'): Promise<Post[]> {
   
   const posts = await Promise.all(files.map(async (filename): Promise<Post> => {
     const filePath = path.join(dir, filename);
+    const { mtimeMs } = fs.statSync(filePath);
+    const cached = postCache.get(filePath);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      return cached.post;
+    }
+
     const fileContent = fs.readFileSync(filePath, 'utf-8');
     const { data, content } = matter(fileContent);
     const date = data.date || '';
     const updated = data.updated || '';
     const slug = filename.replace('.mdx', '');
     
-    return {
+    const post: Post = {
       slug,
       title: data.title || '',
       description: data.description || '',
@@ -137,20 +143,13 @@ async function loadPosts(type: 'blog' | 'projects'): Promise<Post[]> {
       github: data.github,
       projectHref: data.projectHref,
     };
+    postCache.set(filePath, { mtimeMs, post });
+    return post;
   }));
 
-  const publishedPosts = posts
+  return posts
     .filter(post => post.published)
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-  if (CACHE_POSTS) {
-    if (!postsCache) {
-      postsCache = new Map();
-    }
-    postsCache.set(cacheKey, publishedPosts);
-  }
-
-  return publishedPosts;
 }
 
 export async function getPosts(type: 'blog' | 'projects'): Promise<Post[]> {

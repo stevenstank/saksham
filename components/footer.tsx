@@ -19,7 +19,7 @@ export function Footer({ className }: FooterProps) {
       <div className="mx-auto max-w-4xl px-6 sm:px-8">
         <div className="flex flex-col sm:flex-row items-center justify-between gap-4 sm:gap-6">
           <p className="text-sm text-foreground-secondary">
-            © {new Date().getFullYear()} Saksham. All rights reserved.
+            © {new Date().getFullYear()} Saksham
           </p>
           <div className="flex items-center gap-2 sm:gap-4">
             {socialLinks.map((link) => {

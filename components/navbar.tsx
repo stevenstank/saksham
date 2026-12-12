@@ -7,11 +7,18 @@ import { Menu, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const navItems = [
-  { name: "Me", href: "/" },
-  { name: "Blog", href: "/blog" },
   { name: "Projects", href: "/projects" },
+  { name: "Blog", href: "/blog" },
   { name: "Experience", href: "/experience" },
 ];
+
+/** /blog/some-post still marks Blog as the current section. */
+function isActive(pathname: string, href: string) {
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
+
+const linkBase =
+  "text-sm transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded";
 
 export function Navbar() {
   const pathname = usePathname();
@@ -35,77 +42,65 @@ export function Navbar() {
   }, [isOpen]);
 
   return (
-    <nav 
-      className="sticky top-0 z-50 bg-background/80 backdrop-blur-sm"
+    <nav
+      className="sticky top-0 z-50 bg-background/80 backdrop-blur-sm border-b border-zinc-900/60"
       aria-label="Main navigation"
     >
       <div className="mx-auto max-w-4xl px-6 sm:px-8">
-        <div className="relative flex h-16 md:h-20 items-center justify-center">
-          {/* Desktop Navigation */}
-          <div className="hidden md:flex md:items-center md:gap-12 relative" role="navigation" aria-label="Desktop navigation">
-            {navItems.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={cn(
-                  "text-base transition-all hover:text-foreground focus:outline-none focus:ring-2 focus:ring-accent rounded px-4 py-2 relative",
-                  pathname === item.href
-                    ? "text-foreground"
-                    : "text-foreground-secondary"
-                )}
-                style={pathname === item.href ? { textShadow: '0 0 12px rgba(244, 185, 66, 0.3)' } : undefined}
-                aria-current={pathname === item.href ? "page" : undefined}
-              >
-                {item.name}
-                {pathname === item.href && (
-                  <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-8 h-[2px] bg-[#F4B942] rounded-full" style={{ boxShadow: '0 0 8px rgba(244, 185, 66, 0.5)' }} />
-                )}
-              </Link>
-            ))}
-            {/* Elegant flowing line beneath navigation */}
-            <div className="absolute -bottom-1 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent via-[#F4B942]/20 to-transparent" style={{ boxShadow: '0 0 12px rgba(244, 185, 66, 0.15)' }} />
+        <div className="flex h-16 items-center justify-between">
+          <Link
+            href="/"
+            className="font-mono text-sm text-foreground hover:text-accent transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
+            aria-current={pathname === "/" ? "page" : undefined}
+          >
+            saksham
+          </Link>
+
+          <div className="hidden md:flex md:items-center md:gap-8">
+            {navItems.map((item) => {
+              const active = isActive(pathname, item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn(linkBase, "relative py-1", active ? "text-foreground" : "text-foreground-secondary")}
+                  aria-current={active ? "page" : undefined}
+                >
+                  {item.name}
+                  {active && <span className="absolute -bottom-0.5 left-0 right-0 h-px bg-accent" />}
+                </Link>
+              );
+            })}
           </div>
 
-          {/* Mobile Menu Button */}
           <button
             onClick={() => setIsOpen(!isOpen)}
-            className="md:hidden absolute -right-2.5 text-foreground-secondary hover:text-foreground focus:outline-none focus:ring-2 focus:ring-accent rounded p-2.5 transition-all"
+            className="md:hidden -mr-2.5 text-foreground-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded p-2.5 transition-colors"
             aria-label={isOpen ? "Close menu" : "Open menu"}
             aria-expanded={isOpen}
             aria-controls="mobile-menu"
           >
-            {isOpen ? <X size={24} /> : <Menu size={24} />}
+            {isOpen ? <X size={22} /> : <Menu size={22} />}
           </button>
         </div>
 
-        {/* Mobile Navigation */}
         {isOpen && (
-          <div 
-            id="mobile-menu"
-            className="md:hidden pb-4 space-y-1"
-            role="navigation"
-            aria-label="Mobile navigation"
-          >
-            {navItems.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setIsOpen(false)}
-                className={cn(
-                  "block text-base transition-all hover:text-foreground focus:outline-none focus:ring-2 focus:ring-accent rounded px-2 py-3 relative",
-                  pathname === item.href
-                    ? "text-foreground"
-                    : "text-foreground-secondary"
-                )}
-                style={pathname === item.href ? { textShadow: '0 0 12px rgba(244, 185, 66, 0.3)' } : undefined}
-                aria-current={pathname === item.href ? "page" : undefined}
-              >
-                {item.name}
-                {pathname === item.href && (
-                  <span className="absolute bottom-1.5 left-2 w-8 h-[2px] bg-[#F4B942] rounded-full" style={{ boxShadow: '0 0 8px rgba(244, 185, 66, 0.5)' }} />
-                )}
-              </Link>
-            ))}
+          <div id="mobile-menu" className="md:hidden pb-4 flex flex-col">
+            {navItems.map((item) => {
+              const active = isActive(pathname, item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setIsOpen(false)}
+                  className={cn(linkBase, "text-base py-3", active ? "text-foreground" : "text-foreground-secondary")}
+                  aria-current={active ? "page" : undefined}
+                >
+                  {active && <span className="text-accent mr-2" aria-hidden="true">›</span>}
+                  {item.name}
+                </Link>
+              );
+            })}
           </div>
         )}
       </div>

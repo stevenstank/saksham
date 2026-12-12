@@ -1,51 +1,84 @@
 import { Container } from "@/components/container";
 import { Section } from "@/components/section";
-import { Badge } from "@/components/badge";
-import { SocialLinks } from "@/components/social-links";
 import { FadeIn } from "@/components/fade-in";
+import { EntryList, Entry, Meta } from "@/components/entry-list";
+import { getPosts } from "@/lib/mdx";
+import { projects, projectId } from "@/lib/projects";
 import Link from "next/link";
+import { ArrowRight } from "lucide-react";
 
-export default function Home() {
+const inlineLink =
+  "text-foreground underline decoration-zinc-600 underline-offset-4 hover:text-accent hover:decoration-accent transition-colors";
+
+function SectionHeading({ id, href, children }: { id: string; href: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between mb-2">
+      <h2 id={id} className="text-sm font-medium text-foreground-secondary">
+        {children}
+      </h2>
+      <Link
+        href={href}
+        className="inline-flex items-center gap-1.5 py-1 text-sm text-accent hover:text-accent-secondary transition-colors group"
+      >
+        See all
+        <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+      </Link>
+    </div>
+  );
+}
+
+export default async function Home() {
+  const posts = (await getPosts("blog")).slice(0, 3);
+
   return (
     <Container>
-      <Section className="pt-12 sm:pt-24 pb-16">
+      <Section className="pt-14 sm:pt-24 pb-16">
         <FadeIn>
-          <div className="space-y-8">
-            <div className="space-y-3">
-              <h1 className="text-5xl sm:text-6xl lg:text-7xl font-medium tracking-tight">
-                <span className="text-[#F4B942]" style={{ textShadow: '0 0 8px rgba(244, 185, 66, 0.2), 0 0 16px rgba(244, 185, 66, 0.1)' }}>
-                  hi, i&apos;m
-                </span>
-                <br />
-                <span className="text-[#FAFAFA]" style={{ textShadow: '0 0 8px rgba(250, 250, 250, 0.15), 0 0 16px rgba(250, 250, 250, 0.08)' }}>
-                  saksham.
-                </span>
+          <div className="space-y-20">
+            <header className="space-y-6">
+              <h1 className="text-4xl sm:text-5xl font-medium tracking-tight text-foreground">
+                hi, i&apos;m saksham<span className="text-accent">.</span>
               </h1>
-            </div>
+              <p className="max-w-2xl text-lg text-foreground-secondary leading-relaxed">
+                A computer science student who builds backend and systems software from
+                the ground up, mostly in Go. Most of my{" "}
+                <Link href="/projects" className={inlineLink}>projects</Link>{" "}started
+                with a simple question, and the fastest way I&apos;ve found to answer it is to build
+                it myself, then{" "}
+                <Link href="/blog" className={inlineLink}>write about it</Link>.
+              </p>
+            </header>
 
-            <div className="flex flex-wrap gap-3">
-              <Badge>Go</Badge>
-              <Badge>Distributed Systems</Badge>
-              <Badge>Backend</Badge>
-              <Badge>NextJS</Badge>
-            </div>
+            <section aria-labelledby="work">
+              <SectionHeading id="work" href="/projects">Projects</SectionHeading>
+              <EntryList>
+                {projects.filter((p) => p.writeup).map((project) => (
+                  <Entry
+                    key={project.title}
+                    title={project.title}
+                    href={`/projects#${projectId(project)}`}
+                    description={project.summary}
+                    meta={<Meta parts={project.tech.slice(0, 3)} />}
+                  />
+                ))}
+              </EntryList>
+            </section>
 
-            <div className="max-w-2xl space-y-5">
-              <p className="text-lg sm:text-xl text-foreground-secondary leading-relaxed">
-                I&apos;m a computer science student who enjoys building software from the ground up.
-              </p>
-              <p className="text-lg sm:text-xl text-foreground-secondary leading-relaxed">
-                Backend engineering and distributed systems slowly became the rabbit holes I kept coming back to. Most of the projects here started with a simple question, and the fastest way I&apos;ve found to answer it is to build it myself.
-              </p>
-              <p className="text-lg sm:text-xl text-foreground-secondary leading-relaxed">
-                This website is where I share my <Link href="/projects" className="text-foreground hover:text-accent transition-colors underline decoration-dotted underline-offset-4 hover:decoration-solid">projects</Link> and write about everything I learn along the way on my <Link href="/blog" className="text-foreground hover:text-accent transition-colors underline decoration-dotted underline-offset-4 hover:decoration-solid">blog</Link>.
-              </p>
-              <p className="text-lg sm:text-xl text-foreground-secondary leading-relaxed">
-                Currently exploring distributed systems, backend engineering, and writing more than just code.
-              </p>
-            </div>
-
-            <SocialLinks showLabels />
+            {posts.length > 0 && (
+              <section aria-labelledby="writing">
+                <SectionHeading id="writing" href="/blog">Writing</SectionHeading>
+                <EntryList>
+                  {posts.map((post) => (
+                    <Entry
+                      key={post.slug}
+                      title={post.title}
+                      href={`/blog/${post.slug}`}
+                      meta={<Meta parts={[post.formattedDate, post.readingTime]} />}
+                    />
+                  ))}
+                </EntryList>
+              </section>
+            )}
           </div>
         </FadeIn>
       </Section>

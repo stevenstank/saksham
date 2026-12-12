@@ -74,16 +74,16 @@ export default async function BlogPostPage({ params }: BlogPostPageProps) {
               {post.title}
             </h1>
             
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-foreground-secondary">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 font-mono text-xs text-foreground-secondary">
               <time>{post.formattedDate}</time>
               {post.formattedUpdated && (
                 <>
-                  <span>·</span>
+                  <span aria-hidden="true">·</span>
                   <time>Updated {post.formattedUpdated}</time>
                 </>
               )}
-              <span>·</span>
-              <Badge>{post.readingTime}</Badge>
+              <span aria-hidden="true">·</span>
+              <span>{post.readingTime}</span>
             </div>
 
             <div className="flex flex-wrap gap-2">
