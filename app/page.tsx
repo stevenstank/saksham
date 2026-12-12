@@ -4,6 +4,7 @@ import { FadeIn } from "@/components/fade-in";
 import { EntryList, Entry, Meta } from "@/components/entry-list";
 import { getPosts } from "@/lib/mdx";
 import { projects, projectId } from "@/lib/projects";
+import { getContributions, getOssStats } from "@/lib/oss";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 
@@ -29,6 +30,8 @@ function SectionHeading({ id, href, children }: { id: string; href: string; chil
 
 export default async function Home() {
   const posts = (await getPosts("blog")).slice(0, 3);
+  const oss = getOssStats();
+  const latestMerged = getContributions().filter((c) => c.status === "merged").slice(0, 3);
 
   return (
     <Container>
@@ -63,6 +66,26 @@ export default async function Home() {
                 ))}
               </EntryList>
             </section>
+
+            {latestMerged.length > 0 && (
+              <section aria-labelledby="oss">
+                <SectionHeading id="oss" href="/oss">Open source</SectionHeading>
+                <p className="mb-4 font-mono text-xs text-zinc-500">
+                  <Meta parts={[`${oss.merged} merged prs`, `${oss.openPrs} open`, `${oss.repos} repos`]} />
+                </p>
+                <EntryList>
+                  {latestMerged.map((c) => (
+                    <Entry
+                      key={c.url}
+                      title={c.title}
+                      href={c.url}
+                      external
+                      meta={<Meta parts={[c.repo, `#${c.number}`, `merged ${c.formattedDate}`]} />}
+                    />
+                  ))}
+                </EntryList>
+              </section>
+            )}
 
             {posts.length > 0 && (
               <section aria-labelledby="writing">

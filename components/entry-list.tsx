@@ -15,9 +15,11 @@ interface EntryProps {
   meta?: React.ReactNode;
   /** Optional id, so a page can deep-link to the entry. */
   id?: string;
+  /** Off-site link (GitHub): opens in a new tab. */
+  external?: boolean;
 }
 
-export function Entry({ title, href, description, meta, id }: EntryProps) {
+export function Entry({ title, href, description, meta, id, external }: EntryProps) {
   const body = (
     <>
       <h3
@@ -39,7 +41,11 @@ export function Entry({ title, href, description, meta, id }: EntryProps) {
 
   return (
     <li id={id} className="border-b border-zinc-900 scroll-mt-24">
-      {href ? (
+      {href && external ? (
+        <a href={href} target="_blank" rel="noopener noreferrer" className="group block py-5">
+          {body}
+        </a>
+      ) : href ? (
         <Link href={href} className="group block py-5">
           {body}
         </Link>
@@ -50,17 +56,18 @@ export function Entry({ title, href, description, meta, id }: EntryProps) {
   );
 }
 
-/** Joins meta parts with a quiet separator. */
+/** Joins meta parts with a quiet separator. Each part is a flex item, so a
+ *  long line wraps between parts instead of running off a phone screen. */
 export function Meta({ parts }: { parts: (string | undefined | false)[] }) {
   const shown = parts.filter(Boolean) as string[];
   return (
-    <>
+    <span className="inline-flex flex-wrap gap-x-2 gap-y-0.5">
       {shown.map((part, i) => (
-        <span key={part}>
-          {i > 0 && <span className="mx-2" aria-hidden="true">·</span>}
-          {part}
+        <span key={`${i}-${part}`} className="inline-flex gap-x-2">
+          {i > 0 && <span aria-hidden="true">·</span>}
+          <span className="break-all sm:break-normal">{part}</span>
         </span>
       ))}
-    </>
+    </span>
   );
 }

@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 
 const navItems = [
   { name: "Projects", href: "/projects" },
+  { name: "Open source", href: "/oss" },
   { name: "Blog", href: "/blog" },
   { name: "Experience", href: "/experience" },
 ];
