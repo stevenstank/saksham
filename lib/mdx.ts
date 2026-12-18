@@ -149,7 +149,9 @@ async function loadPosts(type: 'blog' | 'projects'): Promise<Post[]> {
 
   return posts
     .filter(post => post.published)
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    // Coming-soon posts have no date; treat it as 0 so the comparator never
+    // returns NaN, which leaves the sort order undefined.
+    .sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0));
 }
 
 export async function getPosts(type: 'blog' | 'projects'): Promise<Post[]> {

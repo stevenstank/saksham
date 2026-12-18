@@ -1,0 +1,107 @@
+---
+title: What Open Source Is Teaching Me
+description: Notes from sending fixes to Go projects I don't own. What the review threads taught me, which fixes merged and which are still waiting, and how I use Claude Code in all of it.
+date: 2026-12-18
+tags: [open-source, go, code-review, engineering, reflection]
+published: true
+---
+
+# what open source is teaching me
+
+every project on this site is something i built from zero. bolt, forge, aether, atlas. i picked the problem, i picked the design, and when something broke it was my fault and my call how to fix it.
+
+open source is the opposite. the code is already there, millions of lines of it, written by people who have thought about it for years. you show up with one bug and a few lines of change, and someone who knows the code far better than you decides whether it's good enough.
+
+my first open source pull request was for [scion](https://github.com/GoogleCloudPlatform/scion/pull/1453), in september: lifecycle tests for its cloud run runtime. it got merged. after that i stopped, and spent the next few months building my own projects instead.
+
+i came back to open source in early december, and this time i've kept at it, mostly in go: storage engines, consensus libraries, message queue clients. the live list is on the <a href="/oss" class="project-link">oss page</a>. most of it is still open.
+
+## the easy issues are gone
+
+when i came back, i did what everyone says to do. open a popular go library, filter by "bug", pick one.
+
+it didn't work. in kong, urfave/cli, go-git, go-toml, expr and koanf almost every open bug already had a pull request, often two or three, and a lot of them looked ai-assisted. go-redis was the same: all 34 open issues had an active pr or a maintainer already on it.
+
+so i tried reading code instead of issue trackers.
+
+my first pr in december came from that. [pond](https://github.com/alitto/pond/pull/158) is a goroutine pool library, and its subpools run their workers by submitting them to a parent pool. the function that does that ignored the error from the parent. if the parent refused the worker, because its queue was full or it was shutting down, the subpool had already reserved a slot for it and never gave it back. the task was lost, `task.Wait()` blocked, and `StopAndWait()` never returned.
+
+nobody had reported it. it was just sitting there, an error nobody checked.
+
+## a fix is where the conversation starts
+
+my longest pr so far is [tikv/pd #11831](https://github.com/tikv/pd/pull/11831), for [issue #11790](https://github.com/tikv/pd/issues/11790). pd is the scheduler that decides where tikv keeps the replicas of each region. when a placement rule changes, say moving voters from hot to warm stores with one voter per zone, pd adds the new voter first and removes the old one later. in between, the region has 4 voters with 2 in the same zone, so losing that zone loses quorum. my fix adds the new voter and removes the old one in a single joint change.
+
+i opened it on december 7. as i write this it has 15 commits, 16 review comments from the maintainer reviewing it, lhy1024, and 23 more from coderabbit.
+
+i thought i was done after the first commit. each round of review found a case i hadn't handled:
+
+- what happens if the swap is interrupted halfway, after the joint change is left but before the old peer is removed? my code could then remove the wrong orphan.
+- what if one of the peers is a pending learner that's still catching up on a snapshot? does that block the swap or not?
+- what about store limits when the swap falls back to removing a peer?
+
+none of these were in my head when i wrote the first version. the reviewer knew where a region gets stuck halfway through a change, and i didn't.
+
+what i do now for each new case: write the table test first, show it fails on my previous commit, then fix it. it's still open, waiting on another round of review.
+
+## the reviewer usually knows a better tool
+
+on [pulsar-client-go #1639](https://github.com/apache/pulsar-client-go/pull/1639) i fixed a memory leak: when the consumer threw away a batch of messages halfway through reading it, the memory reserved for that batch was never released. my fix released it with its own code.
+
+the maintainer's review said, more or less: this is right, but master now has `releaseMessages`, which does exactly this. use that.
+
+they were right. i didn't know the function existed: it was added in another pr while mine was waiting. my version worked. theirs fit the codebase. in a project that isn't yours those aren't the same thing, and the second one is what you should be aiming for.
+
+## prove the bug before you fix it
+
+when a maintainer reads "i think there's a race here", they have to go and convince themselves. when they read "this test hangs on master and passes here under `-race`", they can just run it. on [pulsar #1629](https://github.com/apache/pulsar-client-go/pull/1629) the approving review said exactly that: "they time out on master and pass here under -race."
+
+[seaweedfs #13750](https://github.com/seaweedfs/seaweedfs/pull/13750), which rejects malformed replication strings, came with tests and was merged a little over two hours after i opened it. most of my prs are slower. a lot of them have been open for weeks, and pulsar merged about ten other prs while two of mine waited, so i've rebased both of them more than once.
+
+## sometimes the right contribution isn't a pr
+
+in bbolt, someone else already had a pr open for a bug i was looking at: after a failed `fsync`, the database could keep trusting pages that never made it to disk. while reviewing it i found a gap. the pr set a "sync failed" latch, but only checked it when a new write transaction started. a write already in flight, and any later `db.Sync()` call, would still succeed.
+
+i could have opened a competing pr. instead i [left a review comment](https://github.com/etcd-io/bbolt/pull/1389#issuecomment-7440383403) with the fix and a regression test so the author could pull it in. their pr was there first.
+
+## someone else found the same bug
+
+on december 17, a comment showed up on my [etcd raft pr](https://github.com/etcd-io/raft/pull/568). the bug: a new leader starts with its "uncommitted size" counter at zero, even when it inherits a log tail that hasn't been applied yet, so it can accept more proposals than its limit allows.
+
+the commenter had found the same bug independently, by running a model checker over the raft library. they checked my diff against their model, said it held, and pointed out that one comparison could be `>=` instead of `>` to skip one extra page read at the exact limit. they were right, so i changed it.
+
+i built a model checker a few months ago ([atlas](/blog/building-atlas-inside-a-go-model-checker)), and this is exactly the kind of bug those tools are for.
+
+## how i actually do this
+
+i should be upfront about this, because some projects ask about it and because it would be strange to write an honest journal and leave it out.
+
+i use an ai coding agent, claude code, for a lot of this work. it reads through repos faster than i can, helps me look for bugs, drafts fixes, runs the test suites, and handles the boring parts like rebasing and conflict resolution. it drafts some of my replies too.
+
+what i do: i decide which bugs are worth fixing and which repos to skip. i read every diff before it goes out, run the reproductions, and make sure i can explain the bug and the fix without looking anything up, because that's what a reviewer will ask me to do. when lhy1024 asks what happens if a joint change is interrupted halfway, "the agent wrote it" isn't an answer. i need to know.
+
+i understood what i was shipping. that's the line i hold myself to. if i couldn't defend a change in review, it didn't go out.
+
+it also cuts the other way. the same tools that help me are why every popular issue now has three prs on it. projects have noticed: moby wants the ai tool named in the pr, pgx doesn't want ai-found bug fixes at all, cilium forbids agent-written pr text. so i read each project's policy first, disclose where they ask, and skip the ones that don't want it. it's their project.
+
+## what i'm taking from it
+
+building things from scratch taught me how systems work. open source is teaching me how to work in someone else's: use their helpers, prove my claims, and accept that the person reviewing my code usually knows it better than i do.
+
+a few of these prs deserve their own posts, especially the tikv one. i'll write those up as they land.
+
+## if you're not a tech person
+
+if most of this went over your head, here's the simplest way i can explain it.
+
+a lot of the software you use every day is built on open source code. it's free, anyone can read it, and anyone can suggest a change. but the people who look after each project decide what actually goes in.
+
+so imagine a huge shared book that thousands of people rely on. you find a mistake on one page. you can't just change it yourself. you have to point out the mistake, show exactly why it's wrong, write the correction, and then wait for the people who look after the book to check it.
+
+sometimes they say yes in a couple of hours. sometimes they find something you missed, and you fix that too. sometimes it takes weeks.
+
+that's basically what i've been doing since december.
+
+**i find small mistakes in big shared software, fix them, and learn a lot from the people who check my work.**
+
+thanks for reading.
